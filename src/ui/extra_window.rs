@@ -36,7 +36,7 @@ use crate::ui::widgets::RectF;
 use crate::worker::{HardwareWorker, HwCommand};
 
 const EXTRA_W: f32 = 512.0;
-const EXTRA_H: f32 = 548.0;
+const EXTRA_H: f32 = 474.0;
 const DROP_ROW_H: f32 = 22.0;
 const IDT_SVC_REFRESH: usize = 401;
 const WM_APP_SVC_DONE: u32 = WM_APP + 21;
@@ -111,7 +111,7 @@ struct ExtraState {
     cards: Vec<(RectF, String)>,
 
     // State synced from AppConfig / OS
-    keybinds: [KeyAction; 6],
+    keybinds: [KeyAction; 2],
     kb_awake: bool,
     kb_sleep: bool,
     kb_boot: bool,
@@ -166,7 +166,7 @@ impl ExtraWindow {
             buttons: Vec::new(),
             labels: Vec::new(),
             cards: Vec::new(),
-            keybinds: [KeyAction::None; 6],
+            keybinds: [KeyAction::None; 2],
             kb_awake: true,
             kb_sleep: true,
             kb_boot: true,
@@ -338,9 +338,9 @@ impl ExtraState {
             accent: theme.accent_turbo,
         });
 
-        // Card 1: Key Bindings (FX506HF)
+        // Card 1: Key Bindings (FX506HF — only WMI-emitted slots)
         let c1_y = 40.0;
-        let c1_h = 152.0;
+        let c1_h = 78.0;
         self.cards.push((
             RectF::new(pad, c1_y, full_w, c1_h),
             "Key Bindings (FX506HF)".into(),
@@ -357,10 +357,8 @@ impl ExtraState {
 
         let col_w = (full_w - 30.0) * 0.5;
         for (i, slot) in KEYBIND_SLOTS.iter().enumerate() {
-            let col = i / 3;
-            let row = i % 3;
-            let gx = pad + 10.0 + (col as f32) * (col_w + 10.0);
-            let gy = c1_y + 34.0 + (row as f32) * 38.0;
+            let gx = pad + 10.0 + (i as f32) * (col_w + 10.0);
+            let gy = c1_y + 34.0;
             self.labels
                 .push((RectF::new(gx, gy, col_w, 14.0), slot.label.into(), true));
             self.buttons.push(ExtraBtn {

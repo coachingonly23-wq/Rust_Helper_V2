@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -12,10 +15,11 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HWND_TOPMOST, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    HWND_TOPMOST, KillTimer, LWA_ALPHA, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ShowWindow, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -24,6 +28,7 @@ use crate::ui::theme::{Theme, current_theme};
 
 const IDT_TOAST_TICK: usize = 201;
 const IDT_TOAST_FAILSAFE: usize = 202;
+const WM_APP_TOAST_HIDE: u32 = WM_APP + 31;
 const TOAST_HOLD_MS: u64 = 1200;
 const TOAST_FADE_MS: u64 = 300;
 const TOAST_MIN_W: f32 = 220.0;
@@ -37,6 +42,7 @@ struct ToastState {
     dip_w: f32,
     accent_kind: u8,
     shown_at_ms: u64,
+    show_gen: Arc<AtomicU64>,
     fading: bool,
     visible: bool,
 }
@@ -67,6 +73,7 @@ impl ToastWindow {
             dip_w: 240.0,
             accent_kind: 1,
             shown_at_ms: 0,
+            show_gen: Arc::new(AtomicU64::new(0)),
             fading: false,
             visible: false,
         }));
@@ -116,7 +123,7 @@ impl ToastWindow {
     pub fn show(&self, text: &str, accent_kind: u8) {
         let now = unsafe { GetTickCount64() };
         let dip_w = ((text.chars().count() as f32) * 7.8 + 44.0).clamp(TOAST_MIN_W, TOAST_MAX_W);
-        {
+        let (tok, gen_arc) = {
             let mut st = self.state.borrow_mut();
             st.text = text.to_string();
             st.dip_w = dip_w;
@@ -124,7 +131,9 @@ impl ToastWindow {
             st.shown_at_ms = now;
             st.fading = false;
             st.visible = true;
-        }
+            let next = st.show_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            (next, Arc::clone(&st.show_gen))
+        };
 
         let mut pt = POINT::default();
         unsafe {
@@ -178,10 +187,29 @@ impl ToastWindow {
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        // Posted-message failsafe: guarantees auto-hide even if Windows starves WM_TIMER.
+        let target_raw = self.hwnd.0 as usize;
+        let _ = std::thread::Builder::new()
+            .name("toast-hide".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(TOAST_HOLD_MS + TOAST_FADE_MS + 100));
+                if gen_arc.load(Ordering::Acquire) == tok {
+                    let h = HWND(target_raw as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(h),
+                            WM_APP_TOAST_HIDE,
+                            WPARAM(tok as usize),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            });
     }
 
     pub fn hide_now(&self) {
         if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.show_gen.fetch_add(1, Ordering::AcqRel);
             st.visible = false;
             st.fading = false;
             st.canvas.drop_target();
@@ -196,6 +224,9 @@ impl ToastWindow {
 
 impl Drop for ToastWindow {
     fn drop(&mut self) {
+        if let Ok(st) = self.state.try_borrow() {
+            st.show_gen.fetch_add(1, Ordering::AcqRel);
+        }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_FAILSAFE);
@@ -334,6 +365,26 @@ unsafe extern "system" fn toast_wndproc(
                 let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
                 let _ = KillTimer(Some(hwnd), IDT_TOAST_FAILSAFE);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TOAST_HIDE => {
+            let state = unsafe { &*ptr };
+            let matches_gen = state
+                .try_borrow()
+                .map(|st| st.show_gen.load(Ordering::Acquire) == wparam.0 as u64)
+                .unwrap_or(false);
+            if matches_gen {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.visible = false;
+                    st.fading = false;
+                    st.canvas.drop_target();
+                }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
+                    let _ = KillTimer(Some(hwnd), IDT_TOAST_FAILSAFE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             LRESULT(0)
         }

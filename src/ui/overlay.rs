@@ -436,6 +436,7 @@ impl HardwareOverlay {
                 4,
             );
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), DEFAULT_ALPHA, LWA_ALPHA);
+            let _ = ValidateRect(Some(hwnd), None);
         }
 
         state.borrow_mut().hwnd = hwnd;

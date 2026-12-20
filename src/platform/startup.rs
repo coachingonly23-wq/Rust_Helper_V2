@@ -1,7 +1,7 @@
 #![allow(dead_code)] // Helper surface consumed across Phases 5-6
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, VARIANT_FALSE,
+    CloseHandle, E_FAIL, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree, VARIANT_FALSE,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser};
@@ -282,12 +282,7 @@ fn register_logon_task() -> WinResult<()> {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    "current_exe path unavailable",
-                )
-            })?;
+            .ok_or_else(|| windows::core::Error::new(E_FAIL, "current_exe path unavailable"))?;
         exec.SetPath(&BSTR::from(exe_path))?;
         exec.SetArguments(&BSTR::from("--minimized"))?;
 

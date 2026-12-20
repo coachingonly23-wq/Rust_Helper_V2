@@ -29,30 +29,10 @@ pub struct KeyBindSlot {
     pub default_action: KeyAction,
 }
 
-pub const KEYBIND_SLOTS: [KeyBindSlot; 6] = [
+pub const KEYBIND_SLOTS: [KeyBindSlot; 2] = [
     KeyBindSlot {
         config_key: "m1",
         label: "FN + F2 / Vol-",
-        default_action: KeyAction::None,
-    },
-    KeyBindSlot {
-        config_key: "m2",
-        label: "FN + F3 / Vol+",
-        default_action: KeyAction::None,
-    },
-    KeyBindSlot {
-        config_key: "m3",
-        label: "FN + F4 / Aura",
-        default_action: KeyAction::None,
-    },
-    KeyBindSlot {
-        config_key: "fnc",
-        label: "FN + C",
-        default_action: KeyAction::None,
-    },
-    KeyBindSlot {
-        config_key: "fnv",
-        label: "FN + V",
         default_action: KeyAction::None,
     },
     KeyBindSlot {
