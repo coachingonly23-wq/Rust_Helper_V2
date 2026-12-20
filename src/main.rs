@@ -63,6 +63,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--battery-report") {
+        battery::open_battery_report();
+        return;
+    }
+
     log::configure_file_logging(true, Some(log::default_log_path()));
 
     let guard = match win32::try_acquire_single_instance(ui::main_window::WM_APP_SHOW_POPUP) {

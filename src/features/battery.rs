@@ -335,6 +335,13 @@ pub fn open_battery_report() {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    if !win32::is_elevated() {
+        if !win32::run_elevated_self("--battery-report") {
+            log::write_line("Battery report requires admin permission (UAC cancelled)");
+        }
+        return;
+    }
+
     let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
         return;
     };
@@ -361,6 +368,10 @@ pub fn open_battery_report() {
 
     match status {
         Ok(s) if s.success() && report_path.is_file() && !win32::is_reparse_point(&report_path) => {
+            log::write_line(&format!(
+                "Battery report saved to {}",
+                report_path.display()
+            ));
             win32::shell_open_url(&report_path.to_string_lossy());
         }
         Ok(s) => log::write_line(&format!("powercfg exited with {s}")),

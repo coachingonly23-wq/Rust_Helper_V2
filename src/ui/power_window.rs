@@ -397,7 +397,24 @@ impl PowerState {
         match kind {
             DropdownKind::Profile => {
                 if let Some(&(mode, _)) = PROFILE_OPTIONS.get(idx) {
+                    if let Ok(mut cfg) = AppConfig::global().lock() {
+                        cfg.set_i64("performance_mode", i64::from(mode));
+                        let _ = cfg.flush();
+                    }
                     self.load_profile(mode);
+                    let gen_id = self.worker_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = self.worker_tx.send(HwCommand::ApplyMode {
+                        mode,
+                        generation: gen_id,
+                    });
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(self.parent_hwnd),
+                            WM_APP_SYNC_FROM_CHILD,
+                            WPARAM(1),
+                            LPARAM(0),
+                        )
+                    };
                 }
                 return;
             }
