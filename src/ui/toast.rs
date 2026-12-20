@@ -29,8 +29,8 @@ use crate::ui::theme::{Theme, current_theme};
 const IDT_TOAST_TICK: usize = 201;
 const IDT_TOAST_FAILSAFE: usize = 202;
 const WM_APP_TOAST_HIDE: u32 = WM_APP + 31;
-const TOAST_HOLD_MS: u64 = 1200;
-const TOAST_FADE_MS: u64 = 300;
+const TOAST_HOLD_MS: u64 = 750;
+const TOAST_FADE_MS: u64 = 250;
 const TOAST_MIN_W: f32 = 220.0;
 const TOAST_MAX_W: f32 = 380.0;
 const TOAST_H: i32 = 46;
@@ -192,7 +192,7 @@ impl ToastWindow {
         let _ = std::thread::Builder::new()
             .name("toast-hide".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(TOAST_HOLD_MS + TOAST_FADE_MS + 100));
+                std::thread::sleep(Duration::from_millis(TOAST_HOLD_MS + TOAST_FADE_MS));
                 if gen_arc.load(Ordering::Acquire) == tok {
                     let h = HWND(target_raw as *mut core::ffi::c_void);
                     unsafe {

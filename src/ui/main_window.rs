@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
@@ -67,14 +68,13 @@ use crate::worker::{HardwareWorker, HwCommand};
 pub const WM_APP_WMI_EVENT: u32 = WM_APP + 10;
 const WM_APP_QUIT: u32 = WM_APP + 11;
 pub const WM_APP_SHOW_POPUP: u32 = WM_APP + 12;
+const WM_APP_SENSOR_TICK: u32 = WM_APP + 13;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_ENDSESSION_MSG: u32 = 0x0016;
 const WM_CAPTURECHANGED_MSG: u32 = 0x0215;
-const IDT_SENSOR: usize = 101;
 const IDT_ANIM: usize = 102;
 const IDT_IDLE: usize = 103;
-const IDT_SENSOR_WARMUP: usize = 104;
 
 const CARD_DIP_W: f32 = 420.0;
 const CARD_DIP_H: f32 = 578.0;
@@ -116,12 +116,88 @@ pub fn compute_popup_origin(work: RectI, width: i32, height: i32, margin: i32) -
     (x, y)
 }
 
+struct SensorTicker {
+    ctrl: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SensorTicker {
+    fn spawn(hwnd: HWND) -> Self {
+        let ctrl = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let worker_ctrl = Arc::clone(&ctrl);
+        let hwnd_raw = hwnd.0 as usize;
+        let handle = std::thread::Builder::new()
+            .name("sensor-tick".into())
+            .spawn(move || {
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                let (lock, cvar) = &*worker_ctrl;
+                let Ok(mut state) = lock.lock() else {
+                    return;
+                };
+                loop {
+                    if state.1 {
+                        break;
+                    }
+                    if !state.0 {
+                        let Ok(next) = cvar.wait(state) else {
+                            return;
+                        };
+                        state = next;
+                        continue;
+                    }
+                    let Ok((next, timeout)) = cvar.wait_timeout(state, Duration::from_millis(1000))
+                    else {
+                        return;
+                    };
+                    state = next;
+                    if timeout.timed_out() && state.0 && !state.1 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_APP_SENSOR_TICK,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { ctrl, handle }
+    }
+
+    fn set_active(&self, active: bool) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut state) = lock.lock()
+            && state.0 != active
+        {
+            state.0 = active;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for SensorTicker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut state) = lock.lock() {
+            state.0 = false;
+            state.1 = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 struct MainState {
     hwnd: HWND,
     shared: Rc<D2dShared>,
     canvas: HwndCanvas,
     anim: AnimationEngine,
     tray: Option<TrayController>,
+    last_tray_tip: String,
     toast: Option<ToastWindow>,
     power_win: Option<Rc<PowerWindow>>,
     extra_win: Option<Rc<ExtraWindow>>,
@@ -129,6 +205,7 @@ struct MainState {
     overlay: Option<Rc<HardwareOverlay>>,
     power_watcher: Option<PowerWatcher>,
     _wmi_watcher: Option<WmiEventWatcher>,
+    sensor_ticker: Option<SensorTicker>,
     idle_tracker: KeyboardIdleTracker,
     acpi: Arc<dyn AcpiBackend>,
     nvml: Arc<dyn NvmlBackend>,
@@ -227,8 +304,11 @@ impl MainState {
             &mut self.cpu_tracker,
         ));
         let tip = self.format_tray_tooltip();
-        if let Some(ref mut tray) = self.tray {
-            tray.add_or_update(&tip);
+        if tip != self.last_tray_tip {
+            if let Some(ref mut tray) = self.tray {
+                tray.add_or_update(&tip);
+            }
+            self.last_tray_tip = tip;
         }
     }
 
@@ -1014,6 +1094,7 @@ pub fn run_gui(
         canvas: HwndCanvas::new(),
         anim: AnimationEngine::new(),
         tray: None,
+        last_tray_tip: String::new(),
         toast,
         power_win: None,
         extra_win: None,
@@ -1021,6 +1102,7 @@ pub fn run_gui(
         overlay: None,
         power_watcher: None,
         _wmi_watcher: None,
+        sensor_ticker: None,
         idle_tracker: KeyboardIdleTracker::new(),
         acpi,
         nvml,
@@ -1132,6 +1214,7 @@ pub fn run_gui(
         }
         st.overlay = ov;
         st._wmi_watcher = Some(WmiEventWatcher::spawn_to_hwnd(hwnd, WM_APP_WMI_EVENT));
+        st.sensor_ticker = Some(SensorTicker::spawn(hwnd));
         st.sync_idle_timer();
     }
     input::sync_hotkeys(hwnd);
@@ -1244,6 +1327,9 @@ fn show_popup(state: &RefCell<MainState>) {
         st.anim.start("bat_slider", bat_val, bat_val, 0, now);
         let kb_val = st.kb_slider.value as f32;
         st.anim.start("kb_slider", kb_val, kb_val, 0, now);
+        if let Some(ref ticker) = st.sensor_ticker {
+            ticker.set_active(true);
+        }
         (st.hwnd, x, y, px_w, px_h, st.topmost)
     };
 
@@ -1264,8 +1350,6 @@ fn show_popup(state: &RefCell<MainState>) {
         );
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = SetTimer(Some(hwnd), IDT_SENSOR, 1000, None);
-        let _ = SetTimer(Some(hwnd), IDT_SENSOR_WARMUP, 220, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
     }
@@ -1288,6 +1372,9 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.hovered = None;
         st.kb_dropdown = None;
         st.hovered_kb_drop = None;
+        if let Some(ref ticker) = st.sensor_ticker {
+            ticker.set_active(false);
+        }
         st.canvas.drop_target();
         (st.hwnd, pw, ew, oc, ov_on)
     };
@@ -1302,8 +1389,6 @@ fn hide_popup(state: &RefCell<MainState>) {
         oc.hide();
     }
     unsafe {
-        let _ = KillTimer(Some(hwnd), IDT_SENSOR);
-        let _ = KillTimer(Some(hwnd), IDT_SENSOR_WARMUP);
         let _ = KillTimer(Some(hwnd), IDT_ANIM);
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -2132,6 +2217,25 @@ unsafe extern "system" fn main_wndproc(
             }
             LRESULT(0)
         }
+        WM_APP_SENSOR_TICK => {
+            let should_paint = {
+                let mut st = state.borrow_mut();
+                if st.visible {
+                    st.refresh_sensors();
+                    st.rebuild_layout();
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_paint {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = UpdateWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == IDT_ANIM {
                 let now = unsafe { GetTickCount64() };
@@ -2143,43 +2247,6 @@ unsafe extern "system" fn main_wndproc(
                 }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            } else if wparam.0 == IDT_SENSOR_WARMUP {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), IDT_SENSOR_WARMUP);
-                }
-                let should_paint = {
-                    let mut st = state.borrow_mut();
-                    if st.visible {
-                        st.refresh_sensors();
-                        st.rebuild_layout();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_paint {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        let _ = UpdateWindow(hwnd);
-                    }
-                }
-            } else if wparam.0 == IDT_SENSOR {
-                let should_paint = {
-                    let mut st = state.borrow_mut();
-                    if st.visible {
-                        st.refresh_sensors();
-                        st.rebuild_layout();
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_paint {
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                        let _ = UpdateWindow(hwnd);
-                    }
                 }
             } else if wparam.0 == IDT_IDLE {
                 let mut st = state.borrow_mut();
@@ -2266,19 +2333,18 @@ unsafe extern "system" fn main_wndproc(
                             PostPower::None
                         }
                         PowerEvent::MonitorPowerChanged { on: false } | PowerEvent::Suspending => {
+                            if let Some(ref ticker) = st.sensor_ticker {
+                                ticker.set_active(false);
+                            }
                             unsafe {
                                 let _ = KillTimer(Some(hwnd), IDT_IDLE);
-                                let _ = KillTimer(Some(hwnd), IDT_SENSOR);
-                                let _ = KillTimer(Some(hwnd), IDT_SENSOR_WARMUP);
                             }
                             PostPower::PauseOverlay(st.overlay.clone())
                         }
                         PowerEvent::MonitorPowerChanged { on: true } => {
                             st.sync_idle_timer();
-                            if st.visible {
-                                unsafe {
-                                    let _ = SetTimer(Some(st.hwnd), IDT_SENSOR, 1000, None);
-                                }
+                            if let Some(ref ticker) = st.sensor_ticker {
+                                ticker.set_active(st.visible);
                             }
                             PostPower::ResumeOverlay(st.overlay.clone(), st.hwnd, st.visible)
                         }
@@ -2296,10 +2362,8 @@ unsafe extern "system" fn main_wndproc(
                             st.worker.send(HwCommand::ApplyTufRgb);
                             st.worker.send(HwCommand::ApplyTufPowerFlags);
                             st.sync_idle_timer();
-                            if st.visible {
-                                unsafe {
-                                    let _ = SetTimer(Some(st.hwnd), IDT_SENSOR, 1000, None);
-                                }
+                            if let Some(ref ticker) = st.sensor_ticker {
+                                ticker.set_active(st.visible);
                             }
                             PostPower::ResumeOverlay(st.overlay.clone(), st.hwnd, st.visible)
                         }
@@ -2542,6 +2606,7 @@ unsafe extern "system" fn main_wndproc(
             clamshell::restore_on_exit();
             let taken = state.try_borrow_mut().ok().map(|mut st| {
                 (
+                    st.sensor_ticker.take(),
                     st.overlay.take(),
                     st.toast.take(),
                     st.power_win.take(),
@@ -2550,7 +2615,8 @@ unsafe extern "system" fn main_wndproc(
                     st.tray.take(),
                 )
             });
-            if let Some((ov, toast, pw, ew, oc, tray)) = taken {
+            if let Some((ticker, ov, toast, pw, ew, oc, tray)) = taken {
+                drop(ticker);
                 if let Some(o) = ov {
                     o.hide();
                 }
@@ -2564,8 +2630,6 @@ unsafe extern "system" fn main_wndproc(
                 drop(tray);
             }
             unsafe {
-                let _ = KillTimer(Some(hwnd), IDT_SENSOR);
-                let _ = KillTimer(Some(hwnd), IDT_SENSOR_WARMUP);
                 let _ = KillTimer(Some(hwnd), IDT_ANIM);
                 let _ = KillTimer(Some(hwnd), IDT_IDLE);
                 drop(Rc::from_raw(ptr));
