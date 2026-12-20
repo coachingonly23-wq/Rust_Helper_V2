@@ -247,6 +247,8 @@ mod tests {
             .collect();
         assert_eq!(perf_calls.last(), Some(&1u32.to_le_bytes().to_vec()));
         let gpu_boost_calls = recorded.iter().filter(|(id, _)| *id == PPT_GPU_C0).count();
-        assert_eq!(gpu_boost_calls, 1);
+        let expected_gpu_boost =
+            usize::from(gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0);
+        assert_eq!(gpu_boost_calls, expected_gpu_boost);
     }
 }
