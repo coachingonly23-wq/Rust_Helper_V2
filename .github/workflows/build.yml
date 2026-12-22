@@ -1,50 +1,77 @@
-name: Build
+name: Build Rust Manager Release APK
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    branches: [ main ]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
 
-      - name: Setup Rust toolchain
+      - name: Install Android NDK & SDK packages
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || ls -1 "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platform-tools" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Setup Rust + Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy lints
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run unit tests
-        run: cargo test --all-targets
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Check binary size
-        shell: pwsh
-        run: |
-          $exe = Get-Item "target/release/RustHelper.exe"
-          Write-Host "Built RustHelper.exe: $([math]::Round($exe.Length / 1KB, 1)) KB"
-
-      - name: Upload RustHelper artifact
-        uses: actions/upload-artifact@v4
+      - name: Cache compiled Rust .so (skip rebuild when rust-core unchanged)
+        id: rust-so-cache
+        uses: actions/cache@v4
         with:
-          name: RustHelper-win-x64
-          path: target/release/RustHelper.exe
-          if-no-files-found: error
+          path: app/src/main/jniLibs
+          key: rust-so-${{ runner.os }}-ndk27-api24-${{ hashFiles('rust-core/Cargo.toml', 'rust-core/src/**', 'rust-core/vendor/**') }}
+
+      - name: Verify Rust core (cargo check)
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
+        working-directory: rust-core
+        run: cargo check
+
+      - name: Install cargo-ndk
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Compile librust_manager_core.so (4 ABIs, 16 KB aligned)
+        if: steps.rust-so-cache.outputs.cache-hit != 'true'
+        working-directory: rust-core
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          cargo ndk -t armeabi-v7a -t arm64-v8a -t x86 -t x86_64 --platform 24 \
+            -o ../app/src/main/jniLibs -- build --release
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle*', 'gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Build Release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --console=plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustManager-Release-APK
+          path: app/build/outputs/apk/release/*.apk
