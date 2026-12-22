@@ -195,6 +195,182 @@ pub fn extract_zip_entry(src: &[u8], target_name: &str, out_file: &str) -> Resul
     Err(format!("Entry not found: {target_name}"))
 }
 
+/// Pure-Rust streaming APK/ZIP entry replacer (updates or appends `entry_name` from `new_file`).
+/// Preserves existing compression/payloads for untouched entries, strips stale `META-INF/*`
+/// signatures, and writes atomically via a `.tmp` file.
+pub fn replace_zip_entry(zip_path: &str, entry_name: &str, new_file: &str) -> Result<String, String> {
+    let zip_f = File::open(zip_path).map_err(|e| format!("Open ZIP failed: {e}"))?;
+    let meta = zip_f.metadata().map_err(|e| e.to_string())?;
+    if meta.len() < 22 || meta.len() > crate::MAX_ENGINE_MMAP_BYTES {
+        return Err("ZIP size out of mmap range".to_string());
+    }
+    let mmap = unsafe { memmap2::Mmap::map(&zip_f) }.map_err(|e| e.to_string())?;
+    let src = &mmap[..];
+    let (cd_off, cd_end) = crate::dex::find_zip_cd_range_pub(src)?;
+    let new_data = fs::read(new_file).map_err(|e| format!("Read replacement failed: {e}"))?;
+    let norm_target = entry_name.replace('\\', "/");
+
+    let tmp_path = format!("{zip_path}.tmp");
+    let out_f = File::create(&tmp_path).map_err(|e| e.to_string())?;
+    let mut w = BufWriter::with_capacity(512 * 1024, out_f);
+
+    struct CdRec {
+        hdr: [u8; 46],
+        name: Vec<u8>,
+        extra: Vec<u8>,
+        comment: Vec<u8>,
+        local_off: u32,
+    }
+    let mut new_cd: Vec<CdRec> = Vec::with_capacity(256);
+    let mut out_pos: usize = 0;
+    let mut p = cd_off;
+    let mut replaced = false;
+
+    while p + 46 <= cd_end && src[p..p + 4] == [0x50, 0x4B, 0x01, 0x02] {
+        let comp_size = u32_le(src, p + 20).unwrap_or(0) as usize;
+        let name_len = u16_le(src, p + 28).unwrap_or(0) as usize;
+        let extra_len = u16_le(src, p + 30).unwrap_or(0) as usize;
+        let comment_len = u16_le(src, p + 32).unwrap_or(0) as usize;
+        let lfh_off = u32_le(src, p + 42).unwrap_or(0) as usize;
+        let cd_entry_end = p + 46 + name_len + extra_len + comment_len;
+        if cd_entry_end > cd_end {
+            break;
+        }
+        let name = String::from_utf8_lossy(&src[p + 46..p + 46 + name_len]).replace('\\', "/");
+        let cd_hdr = &src[p..p + 46];
+        let cd_extra = &src[p + 46 + name_len..p + 46 + name_len + extra_len];
+        let cd_comment = &src[p + 46 + name_len + extra_len..cd_entry_end];
+        p = cd_entry_end;
+
+        let upper = name.to_ascii_uppercase();
+        if upper.starts_with("META-INF/")
+            && (upper == "META-INF/MANIFEST.MF"
+                || upper.ends_with(".SF")
+                || upper.ends_with(".RSA")
+                || upper.ends_with(".DSA")
+                || upper.ends_with(".EC"))
+        {
+            continue;
+        }
+
+        if name == norm_target {
+            let (loc, crc, sz) = write_stored_zip_entry(&mut w, &mut out_pos, &norm_target, &new_data)?;
+            let mut hdr = [0u8; 46];
+            hdr[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+            hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+            hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+            hdr[20..24].copy_from_slice(&sz.to_le_bytes());
+            hdr[24..28].copy_from_slice(&sz.to_le_bytes());
+            hdr[28..30].copy_from_slice(&(norm_target.len() as u16).to_le_bytes());
+            hdr[42..46].copy_from_slice(&loc.to_le_bytes());
+            new_cd.push(CdRec {
+                hdr,
+                name: norm_target.as_bytes().to_vec(),
+                extra: Vec::new(),
+                comment: Vec::new(),
+                local_off: loc,
+            });
+            replaced = true;
+            continue;
+        }
+
+        if lfh_off + 30 > src.len() || src[lfh_off..lfh_off + 4] != [0x50, 0x4B, 0x03, 0x04] {
+            continue;
+        }
+        let lfh_n = u16_le(src, lfh_off + 26).unwrap_or(0) as usize;
+        let lfh_e = u16_le(src, lfh_off + 28).unwrap_or(0) as usize;
+        let ps = lfh_off + 30 + lfh_n + lfh_e;
+        let Some(pe) = ps.checked_add(comp_size) else { continue };
+        if pe > src.len() {
+            continue;
+        }
+        let loc = out_pos as u32;
+        w.write_all(&src[lfh_off..pe]).map_err(|e| e.to_string())?;
+        out_pos += pe - lfh_off;
+
+        let mut hdr = [0u8; 46];
+        hdr.copy_from_slice(cd_hdr);
+        hdr[42..46].copy_from_slice(&loc.to_le_bytes());
+        new_cd.push(CdRec {
+            hdr,
+            name: name.into_bytes(),
+            extra: cd_extra.to_vec(),
+            comment: cd_comment.to_vec(),
+            local_off: loc,
+        });
+    }
+
+    if !replaced {
+        let (loc, crc, sz) = write_stored_zip_entry(&mut w, &mut out_pos, &norm_target, &new_data)?;
+        let mut hdr = [0u8; 46];
+        hdr[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        hdr[4..6].copy_from_slice(&20u16.to_le_bytes());
+        hdr[6..8].copy_from_slice(&20u16.to_le_bytes());
+        hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        hdr[20..24].copy_from_slice(&sz.to_le_bytes());
+        hdr[24..28].copy_from_slice(&sz.to_le_bytes());
+        hdr[28..30].copy_from_slice(&(norm_target.len() as u16).to_le_bytes());
+        hdr[42..46].copy_from_slice(&loc.to_le_bytes());
+        new_cd.push(CdRec {
+            hdr,
+            name: norm_target.as_bytes().to_vec(),
+            extra: Vec::new(),
+            comment: Vec::new(),
+            local_off: loc,
+        });
+    }
+
+    let cd_start = out_pos as u32;
+    let total = new_cd.len();
+    for rec in &new_cd {
+        let mut hdr = rec.hdr;
+        hdr[28..30].copy_from_slice(&(rec.name.len() as u16).to_le_bytes());
+        hdr[30..32].copy_from_slice(&(rec.extra.len() as u16).to_le_bytes());
+        hdr[32..34].copy_from_slice(&(rec.comment.len() as u16).to_le_bytes());
+        hdr[42..46].copy_from_slice(&rec.local_off.to_le_bytes());
+        w.write_all(&hdr).map_err(|e| e.to_string())?;
+        w.write_all(&rec.name).map_err(|e| e.to_string())?;
+        w.write_all(&rec.extra).map_err(|e| e.to_string())?;
+        w.write_all(&rec.comment).map_err(|e| e.to_string())?;
+        out_pos += 46 + rec.name.len() + rec.extra.len() + rec.comment.len();
+    }
+    let cd_sz = (out_pos as u32).saturating_sub(cd_start);
+    let cnt16 = total.min(u16::MAX as usize) as u16;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    eocd[8..10].copy_from_slice(&cnt16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&cnt16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&cd_sz.to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_start.to_le_bytes());
+    w.write_all(&eocd).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    drop(w);
+    drop(mmap);
+    drop(zip_f);
+    fs::rename(&tmp_path, zip_path).map_err(|e| e.to_string())?;
+    Ok(format!("OK;SAVED={norm_target};SIZE={}", new_data.len()))
+}
+
+fn write_stored_zip_entry<W: Write>(w: &mut W, out_pos: &mut usize, name: &str, data: &[u8]) -> Result<(u32, u32, u32), String> {
+    let nb = name.as_bytes();
+    let crc = crc32fast::hash(data);
+    let sz = data.len() as u32;
+    let loc = *out_pos as u32;
+    let mut lfh = [0u8; 30];
+    lfh[0..4].copy_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+    lfh[4..6].copy_from_slice(&20u16.to_le_bytes());
+    lfh[14..18].copy_from_slice(&crc.to_le_bytes());
+    lfh[18..22].copy_from_slice(&sz.to_le_bytes());
+    lfh[22..26].copy_from_slice(&sz.to_le_bytes());
+    lfh[26..28].copy_from_slice(&(nb.len() as u16).to_le_bytes());
+    w.write_all(&lfh).map_err(|e| e.to_string())?;
+    w.write_all(nb).map_err(|e| e.to_string())?;
+    w.write_all(data).map_err(|e| e.to_string())?;
+    *out_pos += 30 + nb.len() + data.len();
+    Ok((loc, crc, sz))
+}
+
 /// Fast iterative, symlink-safe recursive directory byte counter in Rust.
 /// Eliminates JVM `File.listFiles()` object churn on huge folders.
 /// Returns `Ok(total_bytes)` or `Err` if root cannot be read.

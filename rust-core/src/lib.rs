@@ -16,6 +16,7 @@ mod layout_inspector;
 mod manifest_sanitize;
 mod pairip_audit;
 mod rv_bridge;
+mod sig_kill;
 mod smali_cfg;
 mod smali_transpile;
 mod zip_ops;
@@ -1282,6 +1283,64 @@ pub extern "system" fn Java_com_rustmanager_app_core_RustCore_nativeExtractZipEn
     }
     let Ok(mmap) = (unsafe { Mmap::map(&file) }) else { return std::ptr::null_mut(); };
     match fs_ops::extract_zip_entry(&mmap[..], en.to_string_lossy().as_ref(), of.to_string_lossy().as_ref()) {
+        Ok(res) => env.new_string(&res).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(e) => env.new_string(&format!("ERROR: {e}")).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rustmanager_app_core_RustCore_nativeReplaceZipEntry<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    zip_path: JString<'local>,
+    entry_name: JString<'local>,
+    new_file: JString<'local>,
+) -> jstring {
+    let Ok(zp) = env.get_string(&zip_path) else { return std::ptr::null_mut(); };
+    let Ok(en) = env.get_string(&entry_name) else { return std::ptr::null_mut(); };
+    let Ok(nf) = env.get_string(&new_file) else { return std::ptr::null_mut(); };
+    match fs_ops::replace_zip_entry(zp.to_string_lossy().as_ref(), en.to_string_lossy().as_ref(), nf.to_string_lossy().as_ref()) {
+        Ok(res) => env.new_string(&res).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(e) => env.new_string(&format!("ERROR: {e}")).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rustmanager_app_core_RustCore_nativeDisasmX86<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    file_path: JString<'local>,
+    offset: jni::sys::jlong,
+    max_insns: jint,
+) -> jstring {
+    let Ok(fp) = env.get_string(&file_path) else { return std::ptr::null_mut(); };
+    match arm64_disasm::disasm_x86_file(fp.to_string_lossy().as_ref(), offset.max(0) as u64, max_insns.max(1) as usize) {
+        Ok(res) => env.new_string(&res).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        Err(e) => env.new_string(&format!("ERROR: {e}")).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rustmanager_app_core_RustCore_nativeKillApkSignature<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    src_apk: JString<'local>,
+    cert_apk: JString<'local>,
+    hook_dex_path: JString<'local>,
+    dst_apk: JString<'local>,
+    enhanced_orig: jboolean,
+) -> jstring {
+    let Ok(sa) = env.get_string(&src_apk) else { return std::ptr::null_mut(); };
+    let Ok(ca) = env.get_string(&cert_apk) else { return std::ptr::null_mut(); };
+    let Ok(hd) = env.get_string(&hook_dex_path) else { return std::ptr::null_mut(); };
+    let Ok(da) = env.get_string(&dst_apk) else { return std::ptr::null_mut(); };
+    match sig_kill::kill_apk_signature_rust(
+        sa.to_string_lossy().as_ref(),
+        ca.to_string_lossy().as_ref(),
+        hd.to_string_lossy().as_ref(),
+        da.to_string_lossy().as_ref(),
+        enhanced_orig != 0,
+    ) {
         Ok(res) => env.new_string(&res).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
         Err(e) => env.new_string(&format!("ERROR: {e}")).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
     }

@@ -32,10 +32,13 @@ class EditorActivity : AppCompatActivity() {
     private lateinit var findBar: LinearLayout
     private lateinit var statusBar: TextView
     private var targetFile: File? = null
+    private var archiveFile: File? = null
+    private var archiveEntry: String? = null
     private var isAxml = false
     private var classDesc: String? = null
     private var currentDexMode = "smali"
     private var wrapOn = false
+    private var fontSizeSp = 12f
     private val undoStack = ArrayDeque<String>()
     private val redoStack = ArrayDeque<String>()
     private var lastSnapshot = ""
@@ -50,6 +53,8 @@ class EditorActivity : AppCompatActivity() {
         val titleText = intent.getStringExtra(EXTRA_TITLE) ?: path?.substringAfterLast('/') ?: "Editor"
         classDesc = intent.getStringExtra(EXTRA_CLASS_DESC)
         targetFile = path?.let { File(it) }
+        archiveFile = intent.getStringExtra(EXTRA_ARCHIVE_PATH)?.let { File(it) }
+        archiveEntry = intent.getStringExtra(EXTRA_ARCHIVE_ENTRY)
         isAxml = intent.getBooleanExtra(EXTRA_IS_AXML, false)
 
         val bg = MaterialColors.getColor(this, com.google.android.material.R.attr.colorSurfaceContainerLowest, 0xFF1A1A1C.toInt())
@@ -92,6 +97,16 @@ class EditorActivity : AppCompatActivity() {
             header.addView(makeBarBtn("Py", accent) { loadDexMode("python") })
             header.addView(makeBarBtn("CFG", accent) { showSmaliCfg() })
         }
+        header.addView(makeBarBtn("A-", fg) {
+            fontSizeSp = (fontSizeSp - 1.5f).coerceAtLeast(9.5f)
+            editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+            lineNums.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+        })
+        header.addView(makeBarBtn("A+", fg) {
+            fontSizeSp = (fontSizeSp + 1.5f).coerceAtMost(20f)
+            editor.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+            lineNums.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
+        })
         header.addView(makeBarBtn("↶", fg) { performUndo() })
         header.addView(makeBarBtn("↷", fg) { performRedo() })
         header.addView(makeBarBtn("Go", fg) { promptGotoLine() })
@@ -133,6 +148,21 @@ class EditorActivity : AppCompatActivity() {
         }
         findBar.addView(findInput)
         findBar.addView(replInput)
+        findBar.addView(makeBarBtn("Next", accent) {
+            val f = findInput.text.toString()
+            if (f.isNotEmpty()) {
+                val txt = editor.text.toString()
+                val from = editor.selectionEnd.coerceAtLeast(0)
+                var pos = txt.indexOf(f, from, ignoreCase = true)
+                if (pos < 0 && from > 0) pos = txt.indexOf(f, 0, ignoreCase = true)
+                if (pos >= 0) {
+                    editor.requestFocus()
+                    editor.setSelection(pos, pos + f.length)
+                } else {
+                    Toast.makeText(this, "Not found", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
         findBar.addView(makeBarBtn("All", accent) {
             val f = findInput.text.toString()
             if (f.isNotEmpty()) {
@@ -481,7 +511,14 @@ class EditorActivity : AppCompatActivity() {
         val content = editor.text.toString()
         io.execute {
             val msg = when {
-                isAxml -> RustCore.encodeAxml(content, f) ?: "AXML encode failed"
+                isAxml -> {
+                    val enc = RustCore.encodeAxml(content, f) ?: "AXML encode failed"
+                    val arch = archiveFile; val entry = archiveEntry
+                    if (!enc.startsWith("ERROR") && arch != null && entry != null) {
+                        val rep = RustCore.replaceZipEntry(arch, entry, f) ?: "APK inject failed"
+                        "$enc | $rep (re-sign APK before install)"
+                    } else enc
+                }
                 classDesc != null && content.trimStart().startsWith(".class") -> {
                     val outDex = File(f.parentFile, f.nameWithoutExtension + "_patched.dex")
                     RustCore.assembleSmali(content, outDex) ?: "Smali assemble failed"
@@ -502,7 +539,11 @@ class EditorActivity : AppCompatActivity() {
                 }
                 else -> runCatching {
                     f.writeText(content)
-                    "Saved ${f.name}"
+                    val arch = archiveFile; val entry = archiveEntry
+                    if (arch != null && entry != null) {
+                        val rep = RustCore.replaceZipEntry(arch, entry, f) ?: "APK inject failed"
+                        "Saved ${f.name} | $rep"
+                    } else "Saved ${f.name}"
                 }.getOrElse { "Error: ${it.message}" }
             }
             runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
@@ -522,5 +563,7 @@ class EditorActivity : AppCompatActivity() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_IS_AXML = "is_axml"
         const val EXTRA_CLASS_DESC = "class_desc"
+        const val EXTRA_ARCHIVE_PATH = "archive_path"
+        const val EXTRA_ARCHIVE_ENTRY = "archive_entry"
     }
 }

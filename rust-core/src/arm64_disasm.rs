@@ -149,6 +149,76 @@ fn decode_a64(addr: u64, insn: u32) -> String {
     format!(".word 0x{insn:08x}")
 }
 
+/// Lightweight pure-Rust x86 / x86_64 disassembler for `.so` native libraries.
+pub fn disasm_x86_file(path: &str, offset: u64, max_insns: usize) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.len() < 1 || offset >= meta.len() {
+        return Ok(String::new());
+    }
+    let count = max_insns.clamp(1, 2048);
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let data = &mmap[..];
+    let mut off = offset as usize;
+    let mut out = String::with_capacity(count * 44);
+    let regs = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    let mut decoded = 0usize;
+
+    while off < data.len() && decoded < count {
+        let addr = off as u64;
+        let op = data[off];
+        let (len, text) = match op {
+            0x90 => (1usize, "nop".to_string()),
+            0xC3 => (1, "ret".to_string()),
+            0xCC => (1, "int3".to_string()),
+            0xC9 => (1, "leave".to_string()),
+            0x50..=0x57 => (1, format!("push {}", regs[(op - 0x50) as usize])),
+            0x58..=0x5F => (1, format!("pop {}", regs[(op - 0x58) as usize])),
+            0xB8..=0xBF if off + 5 <= data.len() => {
+                let imm = u32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]);
+                (5, format!("mov {}, 0x{imm:x}", regs[(op - 0xB8) as usize]))
+            }
+            0xE8 if off + 5 <= data.len() => {
+                let rel = i32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]) as i64;
+                let tgt = (addr as i64 + 5 + rel) as u64;
+                (5, format!("call 0x{tgt:x}"))
+            }
+            0xE9 if off + 5 <= data.len() => {
+                let rel = i32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]) as i64;
+                let tgt = (addr as i64 + 5 + rel) as u64;
+                (5, format!("jmp 0x{tgt:x}"))
+            }
+            0xEB if off + 2 <= data.len() => {
+                let rel = (data[off + 1] as i8) as i64;
+                let tgt = (addr as i64 + 2 + rel) as u64;
+                (2, format!("jmp 0x{tgt:x}"))
+            }
+            0x74 | 0x75 if off + 2 <= data.len() => {
+                let rel = (data[off + 1] as i8) as i64;
+                let tgt = (addr as i64 + 2 + rel) as u64;
+                (2, format!("{} 0x{tgt:x}", if op == 0x74 { "je" } else { "jne" }))
+            }
+            0x0F if off + 2 <= data.len() && data[off + 1] == 0x05 => (2, "syscall".to_string()),
+            0x31 | 0x33 if off + 2 <= data.len() && (data[off + 1] & 0xC0) == 0xC0 => {
+                let r1 = regs[((data[off + 1] >> 3) & 7) as usize];
+                let r2 = regs[(data[off + 1] & 7) as usize];
+                (2, format!("xor {r2}, {r1}"))
+            }
+            0x89 if off + 2 <= data.len() && (data[off + 1] & 0xC0) == 0xC0 => {
+                let r1 = regs[((data[off + 1] >> 3) & 7) as usize];
+                let r2 = regs[(data[off + 1] & 7) as usize];
+                (2, format!("mov {r2}, {r1}"))
+            }
+            _ => (1, format!("db 0x{op:02x}")),
+        };
+        let hex_slice: String = data[off..off + len].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "{addr:08x}:  {hex_slice:<15}  {text}");
+        off += len;
+        decoded += 1;
+    }
+    Ok(out)
+}
+
 /// Lightweight, zero-dependency pure-Rust ARM32 (A32) disassembler for `armeabi-v7a` `.so` libs.
 pub fn disasm_arm32_file(path: &str, offset: u64, max_insns: usize) -> Result<String, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
@@ -212,4 +282,74 @@ fn decode_a32(addr: u64, insn: u32) -> String {
         return format!("svc #0x{:x}", insn & 0x00FF_FFFF);
     }
     format!(".word 0x{insn:08x}")
+}
+
+/// Lightweight pure-Rust x86 / x86_64 disassembler for `.so` native libraries.
+pub fn disasm_x86_file(path: &str, offset: u64, max_insns: usize) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.len() < 1 || offset >= meta.len() {
+        return Ok(String::new());
+    }
+    let count = max_insns.clamp(1, 2048);
+    let mmap = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let data = &mmap[..];
+    let mut off = offset as usize;
+    let mut out = String::with_capacity(count * 44);
+    let regs = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    let mut decoded = 0usize;
+
+    while off < data.len() && decoded < count {
+        let addr = off as u64;
+        let op = data[off];
+        let (len, text) = match op {
+            0x90 => (1usize, "nop".to_string()),
+            0xC3 => (1, "ret".to_string()),
+            0xCC => (1, "int3".to_string()),
+            0xC9 => (1, "leave".to_string()),
+            0x50..=0x57 => (1, format!("push {}", regs[(op - 0x50) as usize])),
+            0x58..=0x5F => (1, format!("pop {}", regs[(op - 0x58) as usize])),
+            0xB8..=0xBF if off + 5 <= data.len() => {
+                let imm = u32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]);
+                (5, format!("mov {}, 0x{imm:x}", regs[(op - 0xB8) as usize]))
+            }
+            0xE8 if off + 5 <= data.len() => {
+                let rel = i32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]) as i64;
+                let tgt = (addr as i64 + 5 + rel) as u64;
+                (5, format!("call 0x{tgt:x}"))
+            }
+            0xE9 if off + 5 <= data.len() => {
+                let rel = i32::from_le_bytes([data[off + 1], data[off + 2], data[off + 3], data[off + 4]]) as i64;
+                let tgt = (addr as i64 + 5 + rel) as u64;
+                (5, format!("jmp 0x{tgt:x}"))
+            }
+            0xEB if off + 2 <= data.len() => {
+                let rel = (data[off + 1] as i8) as i64;
+                let tgt = (addr as i64 + 2 + rel) as u64;
+                (2, format!("jmp 0x{tgt:x}"))
+            }
+            0x74 | 0x75 if off + 2 <= data.len() => {
+                let rel = (data[off + 1] as i8) as i64;
+                let tgt = (addr as i64 + 2 + rel) as u64;
+                (2, format!("{} 0x{tgt:x}", if op == 0x74 { "je" } else { "jne" }))
+            }
+            0x0F if off + 2 <= data.len() && data[off + 1] == 0x05 => (2, "syscall".to_string()),
+            0x31 | 0x33 if off + 2 <= data.len() && (data[off + 1] & 0xC0) == 0xC0 => {
+                let r1 = regs[((data[off + 1] >> 3) & 7) as usize];
+                let r2 = regs[(data[off + 1] & 7) as usize];
+                (2, format!("xor {r2}, {r1}"))
+            }
+            0x89 if off + 2 <= data.len() && (data[off + 1] & 0xC0) == 0xC0 => {
+                let r1 = regs[((data[off + 1] >> 3) & 7) as usize];
+                let r2 = regs[(data[off + 1] & 7) as usize];
+                (2, format!("mov {r2}, {r1}"))
+            }
+            _ => (1, format!("db 0x{op:02x}")),
+        };
+        let hex_slice: String = data[off..off + len].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(out, "{addr:08x}:  {hex_slice:<15}  {text}");
+        off += len;
+        decoded += 1;
+    }
+    Ok(out)
 }

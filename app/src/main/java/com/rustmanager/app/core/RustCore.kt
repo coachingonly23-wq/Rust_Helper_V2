@@ -73,6 +73,9 @@ object RustCore {
     @JvmStatic external fun nativeLayoutStats(xmlText: String): String?
     @JvmStatic external fun nativeListZipEntries(zipPath: String): String?
     @JvmStatic external fun nativeExtractZipEntry(zipPath: String, entryName: String, outFile: String): String?
+    @JvmStatic external fun nativeReplaceZipEntry(zipPath: String, entryName: String, newFile: String): String?
+    @JvmStatic external fun nativeDisasmX86(filePath: String, offset: Long, maxInsns: Int): String?
+    @JvmStatic external fun nativeKillApkSignature(srcApk: String, certApk: String, hookDexPath: String, dstApk: String, enhancedOrig: Boolean): String?
 
     fun hashAll(file: File): String? = if (isAvailable && file.isFile) runCatching { nativeHashAll(file.absolutePath) }.getOrNull() else null
     fun searchDir(dir: File, query: String, subfolders: Boolean = true, matchCase: Boolean = false, maxHits: Int = 500): String? =
@@ -140,4 +143,12 @@ object RustCore {
         if (isAvailable && zip.isFile) runCatching { nativeListZipEntries(zip.absolutePath) }.getOrNull() else null
     fun extractZipEntry(zip: File, entryName: String, outFile: File): String? =
         if (isAvailable && zip.isFile) runCatching { nativeExtractZipEntry(zip.absolutePath, entryName, outFile.absolutePath) }.getOrNull() else null
+    fun replaceZipEntry(zip: File, entryName: String, newFile: File): String? =
+        if (isAvailable && zip.isFile && newFile.isFile) runCatching { nativeReplaceZipEntry(zip.absolutePath, entryName, newFile.absolutePath) }.getOrNull() else null
+    fun disasmX86(file: File, offset: Long = 0L, maxInsns: Int = 256): String? =
+        if (isAvailable && file.isFile) runCatching { nativeDisasmX86(file.absolutePath, offset, maxInsns) }.getOrNull() else null
+    fun killSignature(srcApk: File, hookDex: File, dstApk: File, enhancedOrig: Boolean = false, certApk: File = srcApk): String? =
+        if (isAvailable && srcApk.isFile && hookDex.isFile) runCatching {
+            nativeKillApkSignature(srcApk.absolutePath, certApk.absolutePath, hookDex.absolutePath, dstApk.absolutePath, enhancedOrig)
+        }.getOrNull() else null
 }

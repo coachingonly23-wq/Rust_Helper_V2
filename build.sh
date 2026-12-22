@@ -17,6 +17,14 @@ RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" \
   -o ../app/src/main/jniLibs -- build --release
 cd ..
 
-echo "=== 2. Building Rust Manager Release APK ==="
+echo "=== 2. Building sigkill.dex payload ==="
+mkdir -p /tmp/sigkill_cls app/src/main/assets
+javac --release 8 -cp "$ANDROID_HOME/platforms/android-35/android.jar" \
+  -d /tmp/sigkill_cls tools/sigkill/com/rustmanager/sigkill/*.java
+"$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 21 --output app/src/main/assets \
+  /tmp/sigkill_cls/com/rustmanager/sigkill/*.class
+mv app/src/main/assets/classes.dex app/src/main/assets/sigkill.dex
+
+echo "=== 3. Building Rust Manager Release APK ==="
 ./gradlew :app:assembleRelease --console=plain
 ls -lh app/build/outputs/apk/release/*.apk

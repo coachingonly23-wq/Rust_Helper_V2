@@ -730,6 +730,45 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun promptSignatureKill(apk: File) {
+        val enhancedCb = CheckBox(this).apply {
+            text = "Enhanced Mode (embed original APK & hook sourceDir)"
+            isChecked = false
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        AlertDialogBuilder(this)
+            .setTitle("Signature Kill: ${apk.name}")
+            .setView(enhancedCb)
+            .setPositiveButton("Patch & Auto-Sign") { _, _ ->
+                val enhanced = enhancedCb.isChecked
+                runAsync("Signature Kill: ${apk.name}") {
+                    val hookDex = File(cacheDir, "sigkill.dex")
+                    runCatching {
+                        assets.open("sigkill.dex").use { inp ->
+                            hookDex.outputStream().use { out -> inp.copyTo(out) }
+                        }
+                    }.onFailure {
+                        return@runAsync "ERROR: sigkill.dex asset missing (${it.message})"
+                    }
+                    val tmpApk = File(cacheDir, "rm_sigkill_${System.nanoTime()}.apk")
+                    val outApk = File(apk.parentFile, apk.nameWithoutExtension + "_sigkill.apk")
+                    val res = RustCore.killSignature(apk, hookDex, tmpApk, enhanced) ?: "Signature Kill failed"
+                    val finalMsg = if (res.startsWith("OK") && tmpApk.isFile) {
+                        val signRes = RustCore.signApkAuto(tmpApk, outApk) ?: "Auto-sign failed"
+                        tmpApk.delete()
+                        "$res\n$signRes\nReady APK: ${outApk.absolutePath}"
+                    } else {
+                        tmpApk.delete()
+                        res
+                    }
+                    runOnUiThread { refreshBoth() }
+                    finalMsg
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun promptSignApk(apk: File) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -844,8 +883,8 @@ class MainActivity : AppCompatActivity() {
                             lower.endsWith(".apk") || lower.endsWith(".apks") -> showApkMenu(out)
                             lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") || lower.endsWith(".gif") -> showImagePreview(out)
                             lower.endsWith(".ttf") || lower.endsWith(".otf") -> showFontPreview(out)
-                            lower.endsWith(".xml") -> openEditor(out, isAxml = true)
-                            else -> openEditor(out, isAxml = false)
+                            lower.endsWith(".xml") -> openEditor(out, isAxml = true, archive = arch, entry = entryPath)
+                            else -> openEditor(out, isAxml = false, archive = arch, entry = entryPath)
                         }
                     } else {
                         AlertDialogBuilder(this)
@@ -1127,23 +1166,29 @@ class MainActivity : AppCompatActivity() {
                 "Inspect ELF Symbols / Sections / Strings (Rust)",
                 "ARM64 Disassembly (Pure Rust)",
                 "ARM32 Disassembly (Pure Rust)",
+                "x86 / x86_64 Disassembly (Pure Rust)",
                 "Patch Hex Bytes in .so (Pure Rust)",
                 "Hex View (Rust)"
             )) { _, which ->
                 when (which) {
                     0 -> runAsync(so.name) { RustCore.inspectElf(so) ?: "ELF inspect failed." }
-                    1 -> promptArmDisasm(so, isArm64 = true)
-                    2 -> promptArmDisasm(so, isArm64 = false)
-                    3 -> promptPatchBytes(so)
-                    4 -> runAsync("Hex: ${so.name}") { RustCore.hexDump(so, 0L, 16384) ?: "Empty/failed" }
+                    1 -> promptArmDisasm(so, archMode = 0)
+                    2 -> promptArmDisasm(so, archMode = 1)
+                    3 -> promptArmDisasm(so, archMode = 2)
+                    4 -> promptPatchBytes(so)
+                    5 -> runAsync("Hex: ${so.name}") { RustCore.hexDump(so, 0L, 16384) ?: "Empty/failed" }
                 }
             }
             .setNegativeButton("Close", null)
             .show()
     }
 
-    private fun promptArmDisasm(so: File, isArm64: Boolean) {
-        val label = if (isArm64) "ARM64" else "ARM32"
+    private fun promptArmDisasm(so: File, archMode: Int) {
+        val label = when (archMode) {
+            0 -> "ARM64"
+            1 -> "ARM32"
+            else -> "x86"
+        }
         val inp = EditText(this).apply { hint = "Start offset hex (e.g. 0x1000 or 0)"; setText("0x0"); setSingleLine(true) }
         AlertDialogBuilder(this)
             .setTitle("$label Disasm: ${so.name}")
@@ -1152,7 +1197,12 @@ class MainActivity : AppCompatActivity() {
                 val raw = inp.text.toString().trim().removePrefix("0x").removePrefix("0X")
                 val off = raw.toLongOrNull(16) ?: 0L
                 runAsync("$label @ 0x${off.toString(16).uppercase()}") {
-                    (if (isArm64) RustCore.disasmArm64(so, off, 256) else RustCore.disasmArm32(so, off, 256)) ?: "Failed"
+                    val out = when (archMode) {
+                        0 -> RustCore.disasmArm64(so, off, 256)
+                        1 -> RustCore.disasmArm32(so, off, 256)
+                        else -> RustCore.disasmX86(so, off, 256)
+                    }
+                    out ?: "Failed"
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -1366,6 +1416,7 @@ class MainActivity : AppCompatActivity() {
             "ARSC Summary (Rust)",
             // 4. Clone, Sign & Align
             "Clone APK / Rename Package (Rust)",
+            "Signature Kill (PMS Hook, Pure Rust)",
             "Sign APK V1+V2+V3 (Rust)",
             "Verify Signature V1/V2/V3 (Rust)",
             "ZipAlign 16KB / 4B (Rust)",
@@ -1412,6 +1463,7 @@ class MainActivity : AppCompatActivity() {
                     c.startsWith("Edit AndroidManifest") -> openApkManifestEditor(apk)
                     c.startsWith("Browse / Filter ARSC") -> promptApkArscSearch(apk)
                     c.startsWith("Verify Signature") -> runAsync(apk.name) { RustCore.verifyApk(apk) ?: "Unavailable" }
+                    c.startsWith("Signature Kill") -> promptSignatureKill(apk)
                     c.startsWith("Sign APK") -> promptSignApk(apk)
                     c.startsWith("Clone APK") -> promptCloneApk(apk)
                     c.startsWith("ZipAlign") -> {
@@ -1717,7 +1769,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun runAntiSplit(bundle: File, autoInstall: Boolean = false) {
-        val executeMerge: (Boolean) -> Unit = { doSign ->
+        val executeMerge: (Boolean, Boolean) -> Unit = { doSign, doPairipSigKill ->
             Toast.makeText(this, "AntiSplit running in pure Rust...", Toast.LENGTH_SHORT).show()
             io.execute {
                 val tmp = File(cacheDir, "rs_merge_${System.nanoTime()}")
@@ -1734,9 +1786,35 @@ class MainActivity : AppCompatActivity() {
                     val b = apks.removeAt(baseIdx)
                     apks.add(0, b)
                 }
+                val baseApk = apks.firstOrNull()
                 val outApk = File(bundle.parentFile, bundle.nameWithoutExtension + "_rust_merged.apk")
                 val signedApk = File(bundle.parentFile, bundle.nameWithoutExtension + "_rust_merged_signed.apk")
-                val res = if (apks.size >= 2) RustCore.mergeSplits(apks, outApk) else "No split APKs found ($ext)"
+                var res = if (apks.size >= 2) RustCore.mergeSplits(apks, outApk) else "No split APKs found ($ext)"
+
+                // Auto-handle PairIP / protected splits using base.apk's original Play Store cert + SigKill!
+                if (doPairipSigKill && outApk.isFile && baseApk != null && res?.startsWith("OK") == true) {
+                    val audit = RustCore.auditApkProtection(outApk).orEmpty()
+                    if (audit.contains("PAIRIP_DETECTED") || res.contains("PAIRIP=true")) {
+                        val hookDex = File(cacheDir, "sigkill.dex")
+                        val copiedHook = runCatching {
+                            assets.open("sigkill.dex").use { inp -> hookDex.outputStream().use { out -> inp.copyTo(out) } }
+                            true
+                        }.getOrDefault(false)
+                        if (copiedHook && hookDex.isFile) {
+                            val sigKilledTmp = File(cacheDir, "rs_pairip_sk_${System.nanoTime()}.apk")
+                            val skRes = RustCore.killSignature(outApk, hookDex, sigKilledTmp, enhancedOrig = true, certApk = baseApk)
+                            if (skRes?.startsWith("OK") == true && sigKilledTmp.isFile) {
+                                sigKilledTmp.copyTo(outApk, overwrite = true)
+                                sigKilledTmp.delete()
+                                res = "$res\n$skRes (PairIP Play Cert Hooked)"
+                            } else {
+                                sigKilledTmp.delete()
+                                res = "$res\nPairIP SigKill note: ${skRes ?: "skipped"}"
+                            }
+                        }
+                    }
+                }
+
                 val signedOk = doSign && outApk.isFile && res?.startsWith("OK") == true
                 val sRes = if (signedOk) RustCore.signApkAuto(outApk, signedApk) else null
                 tmp.deleteRecursively()
@@ -1752,18 +1830,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (autoInstall) {
-            executeMerge(true)
+            executeMerge(true, true)
             return
         }
-        val autoSignCb = CheckBox(this).apply {
-            text = "Auto-Sign V1+V2+V3 right after merge (1-click installable APK)"
-            isChecked = true
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
         }
+        val autoSignCb = CheckBox(this).apply {
+            text = "Auto-Sign V1+V2+V3 right after merge"
+            isChecked = true
+        }
+        val pairipCb = CheckBox(this).apply {
+            text = "Auto-hook PairIP / Protected splits (Signature Kill)"
+            isChecked = true
+        }
+        box.addView(autoSignCb)
+        box.addView(pairipCb)
         AlertDialogBuilder(this)
             .setTitle("AntiSplit: ${bundle.name}")
-            .setView(autoSignCb)
-            .setPositiveButton("Merge") { _, _ -> executeMerge(autoSignCb.isChecked) }
+            .setView(box)
+            .setPositiveButton("Merge") { _, _ -> executeMerge(autoSignCb.isChecked, pairipCb.isChecked) }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -1788,18 +1875,46 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "No classes found in ${dex.name}", Toast.LENGTH_LONG).show()
                     return@runOnUiThread
                 }
-                AlertDialogBuilder(this)
-                    .setTitle("${dex.name} (${entries.size} classes)")
-                    .setItems(entries.map { it.first }.toTypedArray()) { _, i ->
-                        val desc = entries[i].second
-                        startActivity(Intent(this, EditorActivity::class.java).apply {
-                            putExtra(EditorActivity.EXTRA_PATH, dex.absolutePath)
-                            putExtra(EditorActivity.EXTRA_TITLE, desc.substringAfterLast('/').removeSuffix(";"))
-                            putExtra(EditorActivity.EXTRA_CLASS_DESC, desc)
-                        })
+                val box = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(8), dp(12), dp(4))
+                }
+                val searchBox = EditText(this).apply {
+                    hint = "Filter ${entries.size} classes..."
+                    setSingleLine(true)
+                }
+                var filtered = entries
+                val listView = android.widget.ListView(this)
+                val listAdapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, filtered.map { it.first }.toMutableList())
+                listView.adapter = listAdapter
+                searchBox.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                    override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                        val q = s?.toString().orEmpty().trim().lowercase(Locale.ROOT)
+                        filtered = if (q.isEmpty()) entries else entries.filter { it.first.lowercase(Locale.ROOT).contains(q) }
+                        listAdapter.clear()
+                        listAdapter.addAll(filtered.map { it.first })
+                        listAdapter.notifyDataSetChanged()
                     }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+                box.addView(searchBox)
+                box.addView(listView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(360)))
+                val dlg = AlertDialogBuilder(this)
+                    .setTitle("${dex.name} (${entries.size})")
+                    .setView(box)
                     .setNegativeButton("Close", null)
-                    .show()
+                    .create()
+                listView.setOnItemClickListener { _, _, i, _ ->
+                    val desc = filtered.getOrNull(i)?.second ?: return@setOnItemClickListener
+                    dlg.dismiss()
+                    startActivity(Intent(this, EditorActivity::class.java).apply {
+                        putExtra(EditorActivity.EXTRA_PATH, dex.absolutePath)
+                        putExtra(EditorActivity.EXTRA_TITLE, desc.substringAfterLast('/').removeSuffix(";"))
+                        putExtra(EditorActivity.EXTRA_CLASS_DESC, desc)
+                    })
+                }
+                dlg.show()
             }
         }
     }
@@ -1889,11 +2004,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openEditor(file: File, isAxml: Boolean) {
+    private fun openEditor(file: File, isAxml: Boolean, archive: File? = null, entry: String? = null) {
         startActivity(Intent(this, EditorActivity::class.java).apply {
             putExtra(EditorActivity.EXTRA_PATH, file.absolutePath)
             putExtra(EditorActivity.EXTRA_TITLE, file.name)
             putExtra(EditorActivity.EXTRA_IS_AXML, isAxml)
+            if (archive != null && entry != null) {
+                putExtra(EditorActivity.EXTRA_ARCHIVE_PATH, archive.absolutePath)
+                putExtra(EditorActivity.EXTRA_ARCHIVE_ENTRY, entry)
+            }
         })
     }
 

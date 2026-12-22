@@ -102,7 +102,7 @@
     </style>
 
     <!-- Bottom bar item styles (AP Manager docked bar) -->
-    <style name="Widget.RustManager.BottomItem">
+    <style name="Widget.RustManager.BottomItem" parent="">
         <item name="android:layout_width">0dp</item>
         <item name="android:layout_height">match_parent</item>
         <item name="android:layout_weight">1</item>
@@ -113,7 +113,7 @@
         <item name="android:background">?attr/selectableItemBackgroundBorderless</item>
     </style>
 
-    <style name="Widget.RustManager.BottomLabel">
+    <style name="Widget.RustManager.BottomLabel" parent="">
         <item name="android:layout_width">wrap_content</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:layout_marginTop">2dp</item>
