@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -12,10 +15,11 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    HWND_TOPMOST, KillTimer, LWA_ALPHA, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    HWND_TOPMOST, KillTimer, LWA_ALPHA, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    ShowWindow, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_NCCREATE, WM_PAINT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
@@ -24,11 +28,112 @@ use crate::ui::theme::{Theme, current_theme};
 
 const IDT_TOAST_TICK: usize = 201;
 const IDT_TOAST_FAILSAFE: usize = 202;
+const WM_APP_TOAST_HIDE: u32 = WM_APP + 31;
 const TOAST_HOLD_MS: u64 = 750;
 const TOAST_FADE_MS: u64 = 250;
 const TOAST_MIN_W: f32 = 220.0;
 const TOAST_MAX_W: f32 = 380.0;
 const TOAST_H: i32 = 46;
+
+struct HideSchedule {
+    token: u64,
+    deadline: Option<Instant>,
+    stop: bool,
+}
+
+struct ToastHideWorker {
+    ctrl: Arc<(Mutex<HideSchedule>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ToastHideWorker {
+    fn spawn(hwnd: HWND) -> Self {
+        let ctrl = Arc::new((
+            Mutex::new(HideSchedule {
+                token: 0,
+                deadline: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_ctrl = Arc::clone(&ctrl);
+        let hwnd_raw = hwnd.0 as usize;
+        let handle = thread::Builder::new()
+            .name("toast-hide".into())
+            .spawn(move || {
+                let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                let (lock, cvar) = &*worker_ctrl;
+                let Ok(mut sched) = lock.lock() else {
+                    return;
+                };
+                loop {
+                    if sched.stop {
+                        break;
+                    }
+                    let Some(deadline) = sched.deadline else {
+                        let Ok(next) = cvar.wait(sched) else {
+                            return;
+                        };
+                        sched = next;
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let tok = sched.token;
+                        sched.deadline = None;
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(target),
+                                WM_APP_TOAST_HIDE,
+                                WPARAM(tok as usize),
+                                LPARAM(0),
+                            );
+                        }
+                        continue;
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let Ok((next, _)) = cvar.wait_timeout(sched, wait) else {
+                        return;
+                    };
+                    sched = next;
+                }
+            })
+            .ok();
+        Self { ctrl, handle }
+    }
+
+    fn schedule(&self, token: u64, delay: Duration) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut sched) = lock.lock() {
+            sched.token = token;
+            sched.deadline = Some(Instant::now() + delay);
+            cvar.notify_all();
+        }
+    }
+
+    fn cancel(&self, token: u64) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut sched) = lock.lock() {
+            sched.token = token;
+            sched.deadline = None;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl Drop for ToastHideWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut sched) = lock.lock() {
+            sched.stop = true;
+            sched.deadline = None;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
 
 struct ToastState {
     shared: Rc<D2dShared>,
@@ -37,6 +142,7 @@ struct ToastState {
     dip_w: f32,
     accent_kind: u8,
     shown_at_ms: u64,
+    show_gen: u64,
     fading: bool,
     visible: bool,
 }
@@ -44,6 +150,7 @@ struct ToastState {
 pub struct ToastWindow {
     hwnd: HWND,
     state: Rc<RefCell<ToastState>>,
+    hide_worker: Option<ToastHideWorker>,
 }
 
 impl ToastWindow {
@@ -67,6 +174,7 @@ impl ToastWindow {
             dip_w: 240.0,
             accent_kind: 1,
             shown_at_ms: 0,
+            show_gen: 0,
             fading: false,
             visible: false,
         }));
@@ -110,21 +218,28 @@ impl ToastWindow {
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 235, LWA_ALPHA);
         }
 
-        Some(Self { hwnd, state })
+        let hide_worker = Some(ToastHideWorker::spawn(hwnd));
+        Some(Self {
+            hwnd,
+            state,
+            hide_worker,
+        })
     }
 
     pub fn show(&self, text: &str, accent_kind: u8) {
         let now = unsafe { GetTickCount64() };
         let dip_w = ((text.chars().count() as f32) * 7.8 + 44.0).clamp(TOAST_MIN_W, TOAST_MAX_W);
-        {
+        let tok = {
             let mut st = self.state.borrow_mut();
             st.text = text.to_string();
             st.dip_w = dip_w;
             st.accent_kind = accent_kind;
             st.shown_at_ms = now;
+            st.show_gen = st.show_gen.wrapping_add(1);
             st.fading = false;
             st.visible = true;
-        }
+            st.show_gen
+        };
 
         let mut pt = POINT::default();
         unsafe {
@@ -178,13 +293,26 @@ impl ToastWindow {
             }
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        // Single reusable failsafe thread: guarantees auto-hide even if Windows starves WM_TIMER.
+        if let Some(ref worker) = self.hide_worker {
+            worker.schedule(tok, Duration::from_millis(TOAST_HOLD_MS + TOAST_FADE_MS));
+        }
     }
 
     pub fn hide_now(&self) {
-        if let Ok(mut st) = self.state.try_borrow_mut() {
+        let tok = if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.show_gen = st.show_gen.wrapping_add(1);
             st.visible = false;
             st.fading = false;
             st.canvas.drop_target();
+            Some(st.show_gen)
+        } else {
+            None
+        };
+        if let Some(ref worker) = self.hide_worker
+            && let Some(t) = tok
+        {
+            worker.cancel(t);
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
@@ -196,6 +324,8 @@ impl ToastWindow {
 
 impl Drop for ToastWindow {
     fn drop(&mut self) {
+        // Join the hide worker before destroying HWND so no post can target a stale handle.
+        drop(self.hide_worker.take());
         unsafe {
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_TICK);
             let _ = KillTimer(Some(self.hwnd), IDT_TOAST_FAILSAFE);
@@ -297,6 +427,7 @@ unsafe extern "system" fn toast_wndproc(
             let elapsed = now.saturating_sub(shown_at);
             if elapsed >= TOAST_HOLD_MS + TOAST_FADE_MS {
                 if let Ok(mut st) = state.try_borrow_mut() {
+                    st.show_gen = st.show_gen.wrapping_add(1);
                     st.visible = false;
                     st.fading = false;
                     st.canvas.drop_target();
@@ -326,6 +457,7 @@ unsafe extern "system" fn toast_wndproc(
         WM_TIMER if wparam.0 == IDT_TOAST_FAILSAFE => {
             let state = unsafe { &*ptr };
             if let Ok(mut st) = state.try_borrow_mut() {
+                st.show_gen = st.show_gen.wrapping_add(1);
                 st.visible = false;
                 st.fading = false;
                 st.canvas.drop_target();
@@ -334,6 +466,26 @@ unsafe extern "system" fn toast_wndproc(
                 let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
                 let _ = KillTimer(Some(hwnd), IDT_TOAST_FAILSAFE);
                 let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_APP_TOAST_HIDE => {
+            let state = unsafe { &*ptr };
+            let matches_gen = state
+                .try_borrow()
+                .map(|st| st.show_gen == wparam.0 as u64)
+                .unwrap_or(false);
+            if matches_gen {
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.visible = false;
+                    st.fading = false;
+                    st.canvas.drop_target();
+                }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_TOAST_TICK);
+                    let _ = KillTimer(Some(hwnd), IDT_TOAST_FAILSAFE);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
             LRESULT(0)
         }

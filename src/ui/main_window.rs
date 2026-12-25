@@ -1288,6 +1288,7 @@ pub fn run_gui(
         && let Some(ov) = state.borrow().overlay.clone()
     {
         ov.show();
+        state.borrow().sync_sensor_ticker();
     }
 
     // Apply initial startup hardware policies cleanly without blocking UI startup
