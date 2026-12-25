@@ -142,6 +142,20 @@ struct BatteryQueryStatus {
 }
 
 static BATTERY_PATH_CACHE: OnceLock<Mutex<Option<Vec<u16>>>> = OnceLock::new();
+static BATTERY_HANDLE_CACHE: OnceLock<Mutex<Option<OwnedHandle>>> = OnceLock::new();
+
+fn invalidate_battery_cache() {
+    if let Some(hcache) = BATTERY_HANDLE_CACHE.get()
+        && let Ok(mut guard) = hcache.lock()
+    {
+        *guard = None;
+    }
+    if let Some(pcache) = BATTERY_PATH_CACHE.get()
+        && let Ok(mut guard) = pcache.lock()
+    {
+        *guard = None;
+    }
+}
 
 fn find_battery_device_path() -> Option<Vec<u16>> {
     let cache = BATTERY_PATH_CACHE.get_or_init(|| Mutex::new(None));
@@ -238,37 +252,40 @@ fn find_battery_device_path() -> Option<Vec<u16>> {
 }
 
 fn read_native_battery_rate_x100() -> Option<i32> {
-    let wide = find_battery_device_path()?;
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )
-    };
-    let Ok(raw_handle) = handle else {
-        if let Some(cache) = BATTERY_PATH_CACHE.get()
-            && let Ok(mut guard) = cache.lock()
-        {
-            *guard = None;
+    let hcache = BATTERY_HANDLE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = hcache.lock().ok()?;
+    if guard.is_none() {
+        let wide = find_battery_device_path()?;
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        let Ok(raw_handle) = handle else {
+            drop(guard);
+            invalidate_battery_cache();
+            return None;
+        };
+        let owned = OwnedHandle(raw_handle);
+        if !owned.is_valid() {
+            return None;
         }
-        return None;
-    };
-    let owned = OwnedHandle(raw_handle);
-    if !owned.is_valid() {
-        return None;
+        *guard = Some(owned);
     }
 
+    let raw_handle = guard.as_ref()?.0;
     let timeout = 0u32;
     let mut tag = 0u32;
     let mut bytes = 0u32;
     if unsafe {
         DeviceIoControl(
-            owned.0,
+            raw_handle,
             IOCTL_BATTERY_QUERY_TAG,
             Some((&raw const timeout).cast()),
             4,
@@ -281,11 +298,9 @@ fn read_native_battery_rate_x100() -> Option<i32> {
     .is_err()
         || tag == 0
     {
-        if let Some(cache) = BATTERY_PATH_CACHE.get()
-            && let Ok(mut guard) = cache.lock()
-        {
-            *guard = None;
-        }
+        *guard = None;
+        drop(guard);
+        invalidate_battery_cache();
         return None;
     }
 
@@ -296,7 +311,7 @@ fn read_native_battery_rate_x100() -> Option<i32> {
     let mut status = BatteryQueryStatus::default();
     if unsafe {
         DeviceIoControl(
-            owned.0,
+            raw_handle,
             IOCTL_BATTERY_QUERY_STATUS,
             Some((&raw const wait).cast()),
             std::mem::size_of::<BatteryWaitStatus>() as u32,
@@ -308,11 +323,9 @@ fn read_native_battery_rate_x100() -> Option<i32> {
     }
     .is_err()
     {
-        if let Some(cache) = BATTERY_PATH_CACHE.get()
-            && let Ok(mut guard) = cache.lock()
-        {
-            *guard = None;
-        }
+        *guard = None;
+        drop(guard);
+        invalidate_battery_cache();
         return None;
     }
 
@@ -331,28 +344,30 @@ pub fn is_ac_online() -> bool {
     }
 }
 
-pub fn open_battery_report() {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    if !win32::is_elevated() {
-        if !win32::run_elevated_self("--battery-report") {
-            log::write_line("Battery report requires admin permission (UAC cancelled)");
-        }
-        return;
-    }
-
-    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-        return;
-    };
+fn battery_report_target() -> Option<(PathBuf, PathBuf)> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
     if !profile.is_dir() || win32::is_reparse_point(&profile) {
-        return;
+        return None;
     }
     let report_path = profile.join("battery-report.html");
     if win32::is_reparse_point(&report_path) {
         log::write_line("Battery report blocked: target is a reparse point");
-        return;
+        return None;
     }
+    Some((profile, report_path))
+}
+
+pub fn generate_battery_report() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if !win32::is_elevated() {
+        log::write_line("Battery report generation requires admin permission");
+        return false;
+    }
+    let Some((profile, report_path)) = battery_report_target() else {
+        return false;
+    };
     let system_dir = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
@@ -372,10 +387,39 @@ pub fn open_battery_report() {
                 "Battery report saved to {}",
                 report_path.display()
             ));
-            win32::shell_open_url(&report_path.to_string_lossy());
+            true
         }
-        Ok(s) => log::write_line(&format!("powercfg exited with {s}")),
-        Err(err) => log::write_line(&format!("Battery report failed: {err}")),
+        Ok(s) => {
+            log::write_line(&format!("powercfg exited with {s}"));
+            false
+        }
+        Err(err) => {
+            log::write_line(&format!("Battery report failed: {err}"));
+            false
+        }
+    }
+}
+
+pub fn open_battery_report() {
+    if win32::is_elevated() {
+        // Never launch the default browser elevated; generate only and let the user open it.
+        let _ = generate_battery_report();
+        return;
+    }
+
+    let Some((_, report_path)) = battery_report_target() else {
+        return;
+    };
+    if !win32::run_elevated_self_wait("--battery-report-gen", 20_000) {
+        log::write_line("Battery report failed or UAC cancelled");
+        return;
+    }
+    if report_path.is_file() && !win32::is_reparse_point(&report_path) {
+        log::write_line(&format!(
+            "Battery report saved to {}",
+            report_path.display()
+        ));
+        win32::shell_open_url(&report_path.to_string_lossy());
     }
 }
 

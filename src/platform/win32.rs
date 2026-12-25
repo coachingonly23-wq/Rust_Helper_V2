@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
-    GetLastError, HANDLE, HLOCAL, HWND, LocalFree, RECT, WIN32_ERROR,
+    GetLastError, HANDLE, HLOCAL, HWND, LocalFree, RECT, WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -23,10 +23,12 @@ use windows::Win32::System::Memory::{
     SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, OpenEventW,
-    OpenProcessToken, SetEvent,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess,
+    OpenEventW, OpenProcessToken, SetEvent, WaitForSingleObject,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, HWND_MESSAGE, PostMessageW, SW_SHOWNORMAL,
 };
@@ -161,7 +163,7 @@ pub fn is_running_as_system() -> bool {
     if needed == 0 {
         return false;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
     if unsafe {
         GetTokenInformation(
             token.0,
@@ -178,6 +180,38 @@ pub fn is_running_as_system() -> bool {
 
     let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
     unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid).as_bool() }
+}
+
+pub fn is_protected_exe_path(path: &Path) -> bool {
+    if is_reparse_point(path) || !path.is_file() {
+        return false;
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    if is_reparse_point(&canonical) {
+        return false;
+    }
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    if !is_admin_owned_dir(parent) {
+        return false;
+    }
+    let raw_lower = canonical.to_string_lossy().to_ascii_lowercase();
+    let normalized = raw_lower.strip_prefix(r"\\?\").unwrap_or(&raw_lower);
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "SystemRoot"] {
+        if let Some(root) = std::env::var_os(var) {
+            let mut prefix = root.to_string_lossy().to_ascii_lowercase();
+            if !prefix.ends_with('\\') {
+                prefix.push('\\');
+            }
+            if normalized.starts_with(&prefix) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub struct SingleInstanceGuard {
@@ -287,23 +321,33 @@ pub fn shell_open_url(url: &str) {
     }
 }
 
-pub fn run_elevated_self(arg: &str) -> bool {
+pub fn run_elevated_self_wait(arg: &str, timeout_ms: u32) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let exe_w = to_wide_null(&exe.to_string_lossy());
     let arg_w = to_wide_null(arg);
-    let res = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(exe_w.as_ptr()),
-            PCWSTR(arg_w.as_ptr()),
-            None,
-            SW_SHOWNORMAL,
-        )
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe_w.as_ptr()),
+        lpParameters: PCWSTR(arg_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
     };
-    (res.0 as isize) > 32
+    if unsafe { ShellExecuteExW(&raw mut sei) }.is_err() {
+        return false;
+    }
+    let proc = OwnedHandle(sei.hProcess);
+    if !proc.is_valid() {
+        return false;
+    }
+    if unsafe { WaitForSingleObject(proc.0, timeout_ms) } != WAIT_OBJECT_0 {
+        return false;
+    }
+    let mut exit_code = 1u32;
+    unsafe { GetExitCodeProcess(proc.0, &raw mut exit_code) }.is_ok() && exit_code == 0
 }
 
 #[cfg(test)]

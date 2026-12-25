@@ -353,29 +353,46 @@ pub fn set_hibernate_after_mins(minutes: u32) {
     log::write_line(&format!("Hibernate on battery -> {minutes} min"));
 }
 
+pub fn clamp_cpu_watts(raw: i64) -> u32 {
+    raw.clamp(
+        i64::from(FX506HF_MIN_TOTAL_WATTS),
+        i64::from(FX506HF_MAX_TOTAL_WATTS),
+    ) as u32
+}
+
+pub fn clamp_gpu_temp(raw: i64) -> u32 {
+    raw.clamp(
+        i64::from(FX506HF_MIN_GPU_TEMP),
+        i64::from(FX506HF_MAX_GPU_TEMP),
+    ) as u32
+}
+
+pub fn clamp_gpu_boost(raw: i64) -> u32 {
+    raw.clamp(0, i64::from(FX506HF_MAX_GPU_BOOST)) as u32
+}
+
 pub fn apply_power_limits(acpi: &dyn AcpiBackend, mode: i32) {
     let (pl1, pl2, apply_power, gpu_temp, gpu_boost) = {
         let Ok(cfg) = AppConfig::global().lock() else {
             return;
         };
         let apply = cfg.get_bool(&format!("auto_apply_power_{mode}"));
-        let pl1 = cfg.get_i64(&format!("powermode_total_{mode}"), 45) as i32;
-        let pl2 = cfg.get_i64(&format!("powermode_slow_{mode}"), pl1 as i64) as i32;
+        let pl1 = cfg.get_i64(&format!("powermode_total_{mode}"), 45);
+        let pl2 = cfg.get_i64(&format!("powermode_slow_{mode}"), pl1);
         let gt = cfg.get_i64(
             &format!("gpu_temp_{mode}"),
             i64::from(default_gpu_temp_for_mode(mode)),
-        ) as i32;
+        );
         let gb = cfg.get_i64(
             &format!("gpu_boost_{mode}"),
             i64::from(default_gpu_boost_for_mode(mode)),
-        ) as i32;
+        );
         (pl1, pl2, apply, gt, gb)
     };
 
     if apply_power {
-        let clamped_pl1 = pl1.clamp(FX506HF_MIN_TOTAL_WATTS, FX506HF_MAX_TOTAL_WATTS) as u32;
-        let clamped_pl2 =
-            (pl2.clamp(FX506HF_MIN_TOTAL_WATTS, FX506HF_MAX_TOTAL_WATTS) as u32).max(clamped_pl1);
+        let clamped_pl1 = clamp_cpu_watts(pl1);
+        let clamped_pl2 = clamp_cpu_watts(pl2).max(clamped_pl1);
         if acpi.is_supported(PPT_APU_A3) {
             let _ = acpi.device_set(PPT_APU_A3, clamped_pl1, Some("PL1"));
         }
@@ -389,8 +406,8 @@ pub fn apply_power_limits(acpi: &dyn AcpiBackend, mode: i32) {
 
     if acpi.device_get(GPU_ECO_ROG) != 1 && gpu::read_dgpu_power_state() == DgpuPowerState::ActiveD0
     {
-        let clamped_temp = gpu_temp.clamp(FX506HF_MIN_GPU_TEMP, FX506HF_MAX_GPU_TEMP) as u32;
-        let clamped_boost = gpu_boost.clamp(0, FX506HF_MAX_GPU_BOOST) as u32;
+        let clamped_temp = clamp_gpu_temp(gpu_temp);
+        let clamped_boost = clamp_gpu_boost(gpu_boost);
         if acpi.is_supported(PPT_GPU_C2) {
             let _ = acpi.device_set(PPT_GPU_C2, clamped_temp, Some("GPUTempTarget"));
         }
@@ -451,5 +468,15 @@ mod tests {
         assert_eq!(default_gpu_boost_for_mode(0), 15);
         assert_eq!(default_gpu_boost_for_mode(1), 15);
         assert_eq!(default_gpu_boost_for_mode(2), 0);
+    }
+
+    #[test]
+    fn clamps_extreme_i64_power_values_without_truncation() {
+        assert_eq!(clamp_cpu_watts(i64::MAX), FX506HF_MAX_TOTAL_WATTS as u32);
+        assert_eq!(clamp_cpu_watts(i64::MIN), FX506HF_MIN_TOTAL_WATTS as u32);
+        assert_eq!(clamp_gpu_temp(9_999_999_999), FX506HF_MAX_GPU_TEMP as u32);
+        assert_eq!(clamp_gpu_temp(-9_999_999_999), FX506HF_MIN_GPU_TEMP as u32);
+        assert_eq!(clamp_gpu_boost(9_999_999_999), FX506HF_MAX_GPU_BOOST as u32);
+        assert_eq!(clamp_gpu_boost(-10), 0);
     }
 }

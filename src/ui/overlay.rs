@@ -1,11 +1,9 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
@@ -32,11 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PWSTR, w};
 
-use crate::acpi::AcpiBackend;
 use crate::acpi::constants::{FX506HF_FAN_MAX_CPU, FX506HF_FAN_MAX_GPU};
 use crate::config::AppConfig;
-use crate::features::nvidia::NvmlBackend;
-use crate::features::sensors::{self, CpuUsageTracker, SensorSnapshot};
+use crate::features::sensors::{self, SensorSnapshot};
+use crate::platform::win32::OwnedHandle;
 use crate::ui::d2d::{
     D2dShared, HwndCanvas, TextStyles, draw_round_rect, draw_text, fill_round_rect,
 };
@@ -44,6 +41,7 @@ use crate::ui::etw_fps::EtwFpsMonitor;
 use crate::ui::power_window::WM_APP_SYNC_FROM_CHILD;
 use crate::ui::theme::{rgba, with_alpha};
 use crate::ui::widgets::RectF;
+use crate::ui::window_util::packed_rgb_to_d2d as packed_to_d2d;
 
 const IDT_OVERLAY: usize = 301;
 const IDT_DRAG_POLL: usize = 302;
@@ -317,9 +315,7 @@ struct OverlayState {
     shared: Rc<D2dShared>,
     scaled_text: Option<(i64, TextStyles)>,
     canvas: HwndCanvas,
-    acpi: Arc<dyn AcpiBackend>,
-    nvml: Arc<dyn NvmlBackend>,
-    cpu_tracker: CpuUsageTracker,
+    shared_snapshot: Arc<Mutex<Option<SensorSnapshot>>>,
     etw: EtwFpsMonitor,
     visible: bool,
     auto_hidden: bool,
@@ -350,8 +346,7 @@ pub struct HardwareOverlay {
 impl HardwareOverlay {
     pub fn create(
         shared: Rc<D2dShared>,
-        acpi: Arc<dyn AcpiBackend>,
-        nvml: Arc<dyn NvmlBackend>,
+        shared_snapshot: Arc<Mutex<Option<SensorSnapshot>>>,
     ) -> Option<Self> {
         let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
             return None;
@@ -374,9 +369,7 @@ impl HardwareOverlay {
             shared,
             scaled_text: None,
             canvas: HwndCanvas::new(),
-            acpi,
-            nvml,
-            cpu_tracker: CpuUsageTracker::new(),
+            shared_snapshot,
             etw: EtwFpsMonitor::new(),
             visible: false,
             auto_hidden: false,
@@ -445,6 +438,10 @@ impl HardwareOverlay {
 
     pub fn is_visible(&self) -> bool {
         self.state.borrow().visible
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state.borrow().paused_for_power
     }
 
     pub fn set_notify_hwnd(&self, hwnd: HWND) {
@@ -560,7 +557,7 @@ impl HardwareOverlay {
                 unsafe {
                     let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     let _ = SetTimer(Some(self.hwnd), IDT_OVERLAY, 1000, None);
-                    let _ = SetTimer(Some(self.hwnd), IDT_DRAG_POLL, 120, None);
+                    let _ = SetTimer(Some(self.hwnd), IDT_DRAG_POLL, 250, None);
                     if show_now {
                         let _ = SetWindowPos(
                             self.hwnd,
@@ -624,7 +621,7 @@ impl HardwareOverlay {
                 },
             );
             let _ = SetTimer(Some(self.hwnd), IDT_OVERLAY, 1000, None);
-            let _ = SetTimer(Some(self.hwnd), IDT_DRAG_POLL, 120, None);
+            let _ = SetTimer(Some(self.hwnd), IDT_DRAG_POLL, 250, None);
             if should_show_now {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -761,20 +758,18 @@ impl OverlayState {
             return;
         }
 
-        let snap = sensors::read_sensors(
-            self.acpi.as_ref(),
-            self.nvml.as_ref(),
-            &mut self.cpu_tracker,
-        );
-        let cpu_v = snap.cpu_usage_pct.unwrap_or(0) as f32;
-        let gpu_v = if snap.gpu.asleep {
-            0.0
-        } else {
-            snap.gpu.gpu_util_pct.unwrap_or(0) as f32
-        };
-        push_history(&mut self.cpu_history, cpu_v);
-        push_history(&mut self.gpu_history, gpu_v);
-        self.snapshot = Some(snap);
+        let snap = self.shared_snapshot.lock().ok().and_then(|g| g.clone());
+        if let Some(snap) = snap {
+            let cpu_v = snap.cpu_usage_pct.unwrap_or(0) as f32;
+            let gpu_v = if snap.gpu.asleep {
+                0.0
+            } else {
+                snap.gpu.gpu_util_pct.unwrap_or(0) as f32
+            };
+            push_history(&mut self.cpu_history, cpu_v);
+            push_history(&mut self.gpu_history, gpu_v);
+            self.snapshot = Some(snap);
+        }
     }
 }
 
@@ -806,19 +801,17 @@ fn is_desktop_process(pid: u32) -> bool {
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return true;
     };
+    let owned = OwnedHandle(handle);
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let ok = unsafe {
         QueryFullProcessImageNameW(
-            handle,
+            owned.0,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buf.as_mut_ptr()),
             &raw mut len,
         )
     };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
     if ok.is_err() {
         return true;
     }
@@ -921,15 +914,6 @@ fn set_click_through(hwnd: HWND, click_through: bool) {
             SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         }
     }
-}
-
-fn packed_to_d2d(packed: u32) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-    rgba(
-        ((packed >> 16) & 0xFF) as u8,
-        ((packed >> 8) & 0xFF) as u8,
-        (packed & 0xFF) as u8,
-        1.0,
-    )
 }
 
 fn paint_overlay(hwnd: HWND, state: &RefCell<OverlayState>) {

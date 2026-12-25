@@ -10,3 +10,4 @@ pub mod theme;
 pub mod toast;
 pub mod tray;
 pub mod widgets;
+pub mod window_util;

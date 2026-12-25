@@ -24,8 +24,6 @@ use windows::Win32::System::Performance::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::acpi::AcpiBackend;
-use crate::acpi::constants::{KEY_BRIGHTNESS_DOWN, KEY_BRIGHTNESS_UP, UNIVERSAL_CONTROL};
 use crate::features::battery;
 use crate::log;
 use crate::platform::win32;
@@ -195,15 +193,6 @@ pub fn auto_screen() {
     let max_hz = get_max_refresh_rate(Some(&panel)).unwrap_or(144);
     let target = target_rate_for_power(battery::is_ac_online(), min_hz, max_hz);
     let _ = set_refresh_rate(&panel, target);
-}
-
-pub fn adjust_brightness_acpi(acpi: &dyn AcpiBackend, up: bool) {
-    let key = if up {
-        KEY_BRIGHTNESS_UP
-    } else {
-        KEY_BRIGHTNESS_DOWN
-    };
-    let _ = acpi.device_set(UNIVERSAL_CONTROL, key, Some("Brightness"));
 }
 
 /// Reads CPU thermal zone temperature in Celsius via a persistent Windows PDH query

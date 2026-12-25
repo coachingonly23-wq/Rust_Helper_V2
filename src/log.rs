@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::platform::win32::is_reparse_point;
+
 const MAX_STARTUP_LINES: usize = 30;
 const MAX_RING_LINES: usize = 400;
 const MAX_FILE_LOG_BYTES: u64 = 512 * 1024;
@@ -180,25 +182,6 @@ fn trim_log_if_oversized(path: &Path, max_bytes: u64) {
         }
     } else if !is_reparse_point(path) {
         let _ = fs::write(path, trimmed);
-    }
-}
-
-fn is_reparse_point(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                    || meta.file_type().is_symlink()
-            }
-            #[cfg(not(windows))]
-            {
-                meta.file_type().is_symlink()
-            }
-        }
-        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
     }
 }
 

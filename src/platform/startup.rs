@@ -46,9 +46,9 @@ impl Drop for ComGuard {
     }
 }
 
-fn with_root_folder<F, R>(f: F) -> WinResult<R>
+fn with_task_service<F, R>(f: F) -> WinResult<R>
 where
-    F: FnOnce(&ITaskFolder) -> WinResult<R>,
+    F: FnOnce(&ITaskService, &ITaskFolder) -> WinResult<R>,
 {
     let _com = ComGuard::init_sta();
     let service: ITaskService =
@@ -62,7 +62,14 @@ where
         )?;
     }
     let folder = unsafe { service.GetFolder(&BSTR::from("\\"))? };
-    f(&folder)
+    f(&service, &folder)
+}
+
+fn with_root_folder<F, R>(f: F) -> WinResult<R>
+where
+    F: FnOnce(&ITaskFolder) -> WinResult<R>,
+{
+    with_task_service(|_, folder| f(folder))
 }
 
 fn current_user_sid_string() -> Option<String> {
@@ -84,7 +91,7 @@ fn current_user_sid_string() -> Option<String> {
         return None;
     }
 
-    let mut buf = vec![0u8; needed as usize];
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
     unsafe {
         GetTokenInformation(
             token,
@@ -231,71 +238,68 @@ fn remove_registry_run() -> bool {
 }
 
 fn register_logon_task() -> WinResult<()> {
-    let _com = ComGuard::init_sta();
-    let service: ITaskService =
-        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)? };
-    unsafe {
-        service.Connect(
-            &VARIANT::default(),
-            &VARIANT::default(),
-            &VARIANT::default(),
-            &VARIANT::default(),
-        )?;
-    }
-    let folder = unsafe { service.GetFolder(&BSTR::from("\\"))? };
-    let definition = unsafe { service.NewTask(0)? };
+    with_task_service(|service, folder| {
+        let definition = unsafe { service.NewTask(0)? };
 
-    unsafe {
-        let reg_info = definition.RegistrationInfo()?;
-        reg_info.SetDescription(&BSTR::from("Rust Helper FX506HF Control"))?;
+        unsafe {
+            let reg_info = definition.RegistrationInfo()?;
+            reg_info.SetDescription(&BSTR::from("Rust Helper FX506HF Control"))?;
 
-        let user_id = current_user_identifier();
-        let principal = definition.Principal()?;
-        principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
-        if let Some(ref uid) = user_id {
-            principal.SetUserId(&BSTR::from(uid.as_str()))?;
-        }
-        principal.SetRunLevel(if win32::is_elevated() {
-            TASK_RUNLEVEL_HIGHEST
-        } else {
-            TASK_RUNLEVEL_LUA
-        })?;
-
-        let settings = definition.Settings()?;
-        settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
-        settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
-        settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
-
-        let triggers = definition.Triggers()?;
-        let trigger = triggers.Create(TASK_TRIGGER_LOGON)?;
-        if let Ok(logon) = trigger.cast::<ILogonTrigger>() {
+            let user_id = current_user_identifier();
+            let principal = definition.Principal()?;
+            principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)?;
             if let Some(ref uid) = user_id {
-                let _ = logon.SetUserId(&BSTR::from(uid.as_str()));
+                principal.SetUserId(&BSTR::from(uid.as_str()))?;
             }
-            let _ = logon.SetDelay(&BSTR::from("PT3S"));
+            let exe_path_buf = std::env::current_exe()
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| windows::core::Error::new(E_FAIL, "current_exe path unavailable"))?;
+            let allow_highest = win32::is_elevated() && win32::is_protected_exe_path(&exe_path_buf);
+            if win32::is_elevated() && !allow_highest {
+                log::write_line(
+                    "Startup task registered without elevation (move EXE into Program Files for elevated auto-start)",
+                );
+            }
+            principal.SetRunLevel(if allow_highest {
+                TASK_RUNLEVEL_HIGHEST
+            } else {
+                TASK_RUNLEVEL_LUA
+            })?;
+
+            let settings = definition.Settings()?;
+            settings.SetDisallowStartIfOnBatteries(VARIANT_FALSE)?;
+            settings.SetStopIfGoingOnBatteries(VARIANT_FALSE)?;
+            settings.SetExecutionTimeLimit(&BSTR::from("PT0S"))?;
+
+            let triggers = definition.Triggers()?;
+            let trigger = triggers.Create(TASK_TRIGGER_LOGON)?;
+            if let Ok(logon) = trigger.cast::<ILogonTrigger>() {
+                if let Some(ref uid) = user_id {
+                    let _ = logon.SetUserId(&BSTR::from(uid.as_str()));
+                }
+                let _ = logon.SetDelay(&BSTR::from("PT3S"));
+            }
+
+            let actions = definition.Actions()?;
+            let action = actions.Create(TASK_ACTION_EXEC)?;
+            let exec: IExecAction = action.cast()?;
+            let exe_path = exe_path_buf.to_string_lossy().into_owned();
+            exec.SetPath(&BSTR::from(exe_path))?;
+            exec.SetArguments(&BSTR::from("--minimized"))?;
+
+            folder.RegisterTaskDefinition(
+                &BSTR::from(TASK_NAME),
+                &definition,
+                TASK_CREATE_OR_UPDATE.0,
+                &VARIANT::default(),
+                &VARIANT::default(),
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &VARIANT::default(),
+            )?;
         }
-
-        let actions = definition.Actions()?;
-        let action = actions.Create(TASK_ACTION_EXEC)?;
-        let exec: IExecAction = action.cast()?;
-        let exe_path = std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| windows::core::Error::new(E_FAIL, "current_exe path unavailable"))?;
-        exec.SetPath(&BSTR::from(exe_path))?;
-        exec.SetArguments(&BSTR::from("--minimized"))?;
-
-        folder.RegisterTaskDefinition(
-            &BSTR::from(TASK_NAME),
-            &definition,
-            TASK_CREATE_OR_UPDATE.0,
-            &VARIANT::default(),
-            &VARIANT::default(),
-            TASK_LOGON_INTERACTIVE_TOKEN,
-            &VARIANT::default(),
-        )?;
-    }
+        Ok(())
+    })?;
     log::write_line("Startup task registered");
     Ok(())
 }

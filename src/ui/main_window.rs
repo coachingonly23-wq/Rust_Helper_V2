@@ -5,10 +5,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
@@ -63,12 +59,14 @@ use crate::ui::tray::{
     MENU_SHOW_USAGE, MENU_SILENT, MENU_TOGGLE_OVERLAY, MENU_TURBO, TrayController, WM_APP_TRAY,
 };
 use crate::ui::widgets::{ActionId, ButtonItem, RectF, SliderItem, draw_button, draw_slider};
+use crate::ui::window_util::{apply_dwm_style, packed_rgb_to_d2d};
 use crate::worker::{HardwareWorker, HwCommand};
 
 pub const WM_APP_WMI_EVENT: u32 = WM_APP + 10;
 const WM_APP_QUIT: u32 = WM_APP + 11;
 pub const WM_APP_SHOW_POPUP: u32 = WM_APP + 12;
 const WM_APP_SENSOR_TICK: u32 = WM_APP + 13;
+const WM_APP_HW_NOTICE: u32 = WM_APP + 14;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_ENDSESSION_MSG: u32 = 0x0016;
@@ -116,41 +114,87 @@ pub fn compute_popup_origin(work: RectI, width: i32, height: i32, margin: i32) -
     (x, y)
 }
 
+struct SensorTickerState {
+    active: bool,
+    stop: bool,
+    poll_now: bool,
+}
+
 struct SensorTicker {
-    ctrl: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    ctrl: Arc<(Mutex<SensorTickerState>, Condvar)>,
+    snapshot: Arc<Mutex<Option<SensorSnapshot>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl SensorTicker {
-    fn spawn(hwnd: HWND) -> Self {
-        let ctrl = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    fn spawn(hwnd: HWND, acpi: Arc<dyn AcpiBackend>, nvml: Arc<dyn NvmlBackend>) -> Self {
+        let ctrl = Arc::new((
+            Mutex::new(SensorTickerState {
+                active: false,
+                stop: false,
+                poll_now: false,
+            }),
+            Condvar::new(),
+        ));
+        let snapshot = Arc::new(Mutex::new(None));
         let worker_ctrl = Arc::clone(&ctrl);
+        let worker_snap = Arc::clone(&snapshot);
         let hwnd_raw = hwnd.0 as usize;
         let handle = std::thread::Builder::new()
             .name("sensor-tick".into())
             .spawn(move || {
                 let target = HWND(hwnd_raw as *mut core::ffi::c_void);
+                let mut cpu_tracker = CpuUsageTracker::new();
                 let (lock, cvar) = &*worker_ctrl;
-                let Ok(mut state) = lock.lock() else {
-                    return;
-                };
                 loop {
-                    if state.1 {
-                        break;
-                    }
-                    if !state.0 {
-                        let Ok(next) = cvar.wait(state) else {
+                    let do_poll = {
+                        let Ok(mut state) = lock.lock() else {
                             return;
                         };
-                        state = next;
-                        continue;
-                    }
-                    let Ok((next, timeout)) = cvar.wait_timeout(state, Duration::from_millis(1000))
-                    else {
-                        return;
+                        if state.stop {
+                            break;
+                        }
+                        if state.poll_now {
+                            state.poll_now = false;
+                            true
+                        } else if !state.active {
+                            let Ok(next) = cvar.wait(state) else {
+                                return;
+                            };
+                            if next.stop {
+                                break;
+                            }
+                            if next.poll_now {
+                                let mut s = next;
+                                s.poll_now = false;
+                                true
+                            } else {
+                                next.active
+                            }
+                        } else {
+                            let Ok((next, timeout)) =
+                                cvar.wait_timeout(state, Duration::from_millis(1000))
+                            else {
+                                return;
+                            };
+                            if next.stop {
+                                break;
+                            }
+                            if next.poll_now {
+                                let mut s = next;
+                                s.poll_now = false;
+                                true
+                            } else {
+                                timeout.timed_out() && next.active
+                            }
+                        }
                     };
-                    state = next;
-                    if timeout.timed_out() && state.0 && !state.1 {
+                    if do_poll {
+                        let snap =
+                            sensors::read_sensors(acpi.as_ref(), nvml.as_ref(), &mut cpu_tracker);
+                        if let Ok(mut guard) = worker_snap.lock() {
+                            *guard = Some(snap);
+                        }
                         unsafe {
                             let _ = PostMessageW(
                                 Some(target),
@@ -163,15 +207,34 @@ impl SensorTicker {
                 }
             })
             .ok();
-        Self { ctrl, handle }
+        Self {
+            ctrl,
+            snapshot,
+            handle,
+        }
+    }
+
+    fn snapshot_handle(&self) -> Arc<Mutex<Option<SensorSnapshot>>> {
+        Arc::clone(&self.snapshot)
     }
 
     fn set_active(&self, active: bool) {
         let (lock, cvar) = &*self.ctrl;
         if let Ok(mut state) = lock.lock()
-            && state.0 != active
+            && state.active != active
         {
-            state.0 = active;
+            state.active = active;
+            if active {
+                state.poll_now = true;
+            }
+            cvar.notify_all();
+        }
+    }
+
+    fn trigger_now(&self) {
+        let (lock, cvar) = &*self.ctrl;
+        if let Ok(mut state) = lock.lock() {
+            state.poll_now = true;
             cvar.notify_all();
         }
     }
@@ -181,8 +244,8 @@ impl Drop for SensorTicker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.ctrl;
         if let Ok(mut state) = lock.lock() {
-            state.0 = false;
-            state.1 = true;
+            state.active = false;
+            state.stop = true;
             cvar.notify_all();
         }
         if let Some(h) = self.handle.take() {
@@ -210,7 +273,6 @@ struct MainState {
     acpi: Arc<dyn AcpiBackend>,
     nvml: Arc<dyn NvmlBackend>,
     worker: HardwareWorker,
-    cpu_tracker: CpuUsageTracker,
     sensors: Option<SensorSnapshot>,
     visible: bool,
     last_shown_ms: u64,
@@ -298,17 +360,28 @@ impl MainState {
     }
 
     fn refresh_sensors(&mut self) {
-        self.sensors = Some(sensors::read_sensors(
-            self.acpi.as_ref(),
-            self.nvml.as_ref(),
-            &mut self.cpu_tracker,
-        ));
+        if let Some(ref ticker) = self.sensor_ticker
+            && let Ok(guard) = ticker.snapshot.lock()
+            && let Some(ref snap) = *guard
+        {
+            self.sensors = Some(snap.clone());
+        }
         let tip = self.format_tray_tooltip();
         if tip != self.last_tray_tip {
             if let Some(ref mut tray) = self.tray {
                 tray.add_or_update(&tip);
             }
             self.last_tray_tip = tip;
+        }
+    }
+
+    fn sync_sensor_ticker(&self) {
+        let overlay_active = self
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.is_visible() && !o.is_paused());
+        if let Some(ref ticker) = self.sensor_ticker {
+            ticker.set_active(self.visible || overlay_active);
         }
     }
 
@@ -795,9 +868,6 @@ impl MainState {
             }
             ActionId::StopGpuApps => {
                 self.worker.send(HwCommand::StopGpuApps);
-                if let Some(ref t) = self.toast {
-                    t.show("Stopping GPU Apps", 2);
-                }
             }
             ActionId::ScreenAuto => {
                 self.screen_auto = true;
@@ -1038,15 +1108,6 @@ impl MainState {
     }
 }
 
-fn packed_rgb_to_d2d(packed: u32) -> D2D1_COLOR_F {
-    rgba(
-        ((packed >> 16) & 0xFF) as u8,
-        ((packed >> 8) & 0xFF) as u8,
-        (packed & 0xFF) as u8,
-        1.0,
-    )
-}
-
 pub fn run_gui(
     guard: SingleInstanceGuard,
     acpi: Arc<dyn AcpiBackend>,
@@ -1107,7 +1168,6 @@ pub fn run_gui(
         acpi,
         nvml,
         worker,
-        cpu_tracker: CpuUsageTracker::new(),
         sensors: None,
         visible: false,
         last_shown_ms: 0,
@@ -1198,15 +1258,15 @@ pub fn run_gui(
         st.sync_from_hardware_and_config(startup_enabled);
         let shared_c = Rc::clone(&st.shared);
         let max_hz = st.max_hz;
+        st.worker
+            .set_notice_target(hwnd.0 as usize, WM_APP_HW_NOTICE);
+        let ticker = SensorTicker::spawn(hwnd, Arc::clone(&st.acpi), Arc::clone(&st.nvml));
+        let snap_handle = ticker.snapshot_handle();
+        st.sensor_ticker = Some(ticker);
         st.power_win =
             PowerWindow::create(hwnd, Rc::clone(&shared_c), &st.worker, max_hz).map(Rc::new);
         st.extra_win = ExtraWindow::create(hwnd, Rc::clone(&shared_c), &st.worker).map(Rc::new);
-        let ov = HardwareOverlay::create(
-            Rc::clone(&shared_c),
-            Arc::clone(&st.acpi),
-            Arc::clone(&st.nvml),
-        )
-        .map(Rc::new);
+        let ov = HardwareOverlay::create(Rc::clone(&shared_c), snap_handle).map(Rc::new);
         if let Some(ref ov_rc) = ov {
             ov_rc.set_notify_hwnd(hwnd);
             st.overlay_cfg_win =
@@ -1214,7 +1274,7 @@ pub fn run_gui(
         }
         st.overlay = ov;
         st._wmi_watcher = Some(WmiEventWatcher::spawn_to_hwnd(hwnd, WM_APP_WMI_EVENT));
-        st.sensor_ticker = Some(SensorTicker::spawn(hwnd));
+        st.sync_sensor_ticker();
         st.sync_idle_timer();
     }
     input::sync_hotkeys(hwnd);
@@ -1248,6 +1308,7 @@ pub fn run_gui(
         });
         st.worker.send(HwCommand::ApplyTufRgb);
         st.worker.send(HwCommand::ApplyTufPowerFlags);
+        clamshell::recover_if_dirty();
         clamshell::update_lid_action_if_enabled();
     }
     if start_minimized {
@@ -1327,9 +1388,7 @@ fn show_popup(state: &RefCell<MainState>) {
         st.anim.start("bat_slider", bat_val, bat_val, 0, now);
         let kb_val = st.kb_slider.value as f32;
         st.anim.start("kb_slider", kb_val, kb_val, 0, now);
-        if let Some(ref ticker) = st.sensor_ticker {
-            ticker.set_active(true);
-        }
+        st.sync_sensor_ticker();
         (st.hwnd, x, y, px_w, px_h, st.topmost)
     };
 
@@ -1372,9 +1431,7 @@ fn hide_popup(state: &RefCell<MainState>) {
         st.hovered = None;
         st.kb_dropdown = None;
         st.hovered_kb_drop = None;
-        if let Some(ref ticker) = st.sensor_ticker {
-            ticker.set_active(false);
-        }
+        st.sync_sensor_ticker();
         st.canvas.drop_target();
         (st.hwnd, pw, ew, oc, ov_on)
     };
@@ -1418,6 +1475,7 @@ fn toggle_power_window(state: &RefCell<MainState>) {
         pw.toggle(hwnd, mode);
     }
     let mut st = state.borrow_mut();
+    st.sync_sensor_ticker();
     st.rebuild_layout();
     if let Some(ref ocfg) = st.overlay_cfg_win {
         ocfg.sync_and_redraw();
@@ -1449,6 +1507,7 @@ fn toggle_extra_window(state: &RefCell<MainState>) {
         ew.toggle(hwnd);
     }
     let mut st = state.borrow_mut();
+    st.sync_sensor_ticker();
     st.rebuild_layout();
     if let Some(ref ocfg) = st.overlay_cfg_win {
         ocfg.sync_and_redraw();
@@ -1480,6 +1539,7 @@ fn toggle_overlay_config(state: &RefCell<MainState>) {
         oc.toggle(hwnd);
     }
     let mut st = state.borrow_mut();
+    st.sync_sensor_ticker();
     st.rebuild_layout();
     if let Some(ref ocfg) = st.overlay_cfg_win {
         ocfg.sync_and_redraw();
@@ -1502,6 +1562,7 @@ fn toggle_overlay(state: &RefCell<MainState>) {
         let _ = cfg.flush();
     }
     let mut st = state.borrow_mut();
+    st.sync_sensor_ticker();
     st.rebuild_layout();
     if let Some(ref ocfg) = st.overlay_cfg_win {
         ocfg.sync_and_redraw();
@@ -1623,25 +1684,6 @@ fn pick_keyboard_color(state: &RefCell<MainState>) {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-fn apply_dwm_style(hwnd: HWND, dark: bool) {
-    let dark_val: u32 = u32::from(dark);
-    let round_pref: u32 = 2; // DWMWCP_ROUND
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_val).cast(),
-            4,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const round_pref).cast(),
-            4,
-        );
     }
 }
 
@@ -2220,8 +2262,8 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_SENSOR_TICK => {
             let should_paint = {
                 let mut st = state.borrow_mut();
+                st.refresh_sensors();
                 if st.visible {
-                    st.refresh_sensors();
                     st.rebuild_layout();
                     true
                 } else {
@@ -2232,6 +2274,15 @@ unsafe extern "system" fn main_wndproc(
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = UpdateWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_HW_NOTICE => {
+            let notices = state.borrow().worker.drain_notices();
+            if let Some(ref t) = state.borrow().toast {
+                for n in notices {
+                    t.show(&n.message, n.accent);
                 }
             }
             LRESULT(0)
@@ -2343,9 +2394,6 @@ unsafe extern "system" fn main_wndproc(
                         }
                         PowerEvent::MonitorPowerChanged { on: true } => {
                             st.sync_idle_timer();
-                            if let Some(ref ticker) = st.sensor_ticker {
-                                ticker.set_active(st.visible);
-                            }
                             PostPower::ResumeOverlay(st.overlay.clone(), st.hwnd, st.visible)
                         }
                         PowerEvent::Resumed => {
@@ -2357,14 +2405,14 @@ unsafe extern "system" fn main_wndproc(
                             if st.screen_auto {
                                 st.worker.send(HwCommand::AutoScreen);
                             }
+                            if st.gpu_auto {
+                                st.worker.send(HwCommand::AutoGpuMode);
+                            }
                             st.worker
                                 .send(HwCommand::SetTufBrightness { level: kb_lvl });
                             st.worker.send(HwCommand::ApplyTufRgb);
                             st.worker.send(HwCommand::ApplyTufPowerFlags);
                             st.sync_idle_timer();
-                            if let Some(ref ticker) = st.sensor_ticker {
-                                ticker.set_active(st.visible);
-                            }
                             PostPower::ResumeOverlay(st.overlay.clone(), st.hwnd, st.visible)
                         }
                         PowerEvent::LidStateChanged { .. } => {
@@ -2384,6 +2432,7 @@ unsafe extern "system" fn main_wndproc(
                         if let Some(o) = ov {
                             o.set_display_paused(false);
                         }
+                        state.borrow().sync_sensor_ticker();
                         if vis {
                             unsafe {
                                 let _ = InvalidateRect(Some(main_hwnd), None, false);
@@ -2404,6 +2453,9 @@ unsafe extern "system" fn main_wndproc(
                     .unwrap_or(false);
                 if should_refresh && let Ok(mut st) = state.try_borrow_mut() {
                     st.last_tray_hover_ms = now;
+                    if let Some(ref ticker) = st.sensor_ticker {
+                        ticker.trigger_now();
+                    }
                     st.refresh_sensors();
                 }
             } else if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
@@ -2517,6 +2569,7 @@ unsafe extern "system" fn main_wndproc(
             let (visible, topmost) = {
                 let mut st = state.borrow_mut();
                 st.sync_from_hardware_and_config(startup_enabled);
+                st.sync_sensor_ticker();
                 st.sync_idle_timer();
                 if wparam.0 == 0 {
                     st.worker.send(HwCommand::SetBatteryLimit {
@@ -2559,19 +2612,21 @@ unsafe extern "system" fn main_wndproc(
             LRESULT(0)
         }
         WM_ENDSESSION_MSG => {
-            if wparam.0 != 0
-                && AppConfig::global()
+            if wparam.0 != 0 {
+                clamshell::restore_on_exit();
+                if AppConfig::global()
                     .lock()
                     .map(|c| c.get_bool("gpu_enable_shutdown"))
                     .unwrap_or(false)
-            {
-                let (acpi, nvml) = {
-                    let st = state.borrow();
-                    (Arc::clone(&st.acpi), Arc::clone(&st.nvml))
-                };
-                if gpu::read_gpu_mode(acpi.as_ref()) == GpuMode::Eco {
-                    let _ = gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), GpuMode::Standard);
-                    log::write_line("Re-enabled dGPU before Windows shutdown");
+                {
+                    let (acpi, nvml) = {
+                        let st = state.borrow();
+                        (Arc::clone(&st.acpi), Arc::clone(&st.nvml))
+                    };
+                    if gpu::read_gpu_mode(acpi.as_ref()) == GpuMode::Eco {
+                        let _ = gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), GpuMode::Standard);
+                        log::write_line("Re-enabled dGPU before Windows shutdown");
+                    }
                 }
             }
             LRESULT(0)

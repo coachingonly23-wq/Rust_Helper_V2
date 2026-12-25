@@ -3,9 +3,6 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -35,6 +32,7 @@ use crate::ui::overlay::{
 use crate::ui::power_window::WM_APP_SYNC_FROM_CHILD;
 use crate::ui::theme::{current_theme, invalidate_theme_cache, rgba, with_alpha};
 use crate::ui::widgets::{RectF, SliderItem, draw_slider};
+use crate::ui::window_util::{apply_dwm_style, packed_rgb_to_d2d as packed_to_d2d};
 
 const CFG_W: f32 = 384.0;
 const CFG_H: f32 = 538.0;
@@ -529,34 +527,6 @@ impl CfgState {
                 );
             }
         }
-    }
-}
-
-fn packed_to_d2d(packed: u32) -> D2D1_COLOR_F {
-    rgba(
-        ((packed >> 16) & 0xFF) as u8,
-        ((packed >> 8) & 0xFF) as u8,
-        (packed & 0xFF) as u8,
-        1.0,
-    )
-}
-
-fn apply_dwm_style(hwnd: HWND, dark: bool) {
-    let dark_val: u32 = u32::from(dark);
-    let round_pref: u32 = 2;
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_val).cast(),
-            4,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const round_pref).cast(),
-            4,
-        );
     }
 }
 

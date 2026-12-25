@@ -106,6 +106,7 @@ pub fn find_nvidia_devnode() -> Option<u32> {
 static NVIDIA_DEVINST_CACHE: AtomicU32 = AtomicU32::new(0);
 
 fn query_devnode_power_state(dev_inst: u32) -> Option<DgpuPowerState> {
+    const DEVPROP_TYPE_BINARY: u32 = 3;
     let mut prop_type = DEVPROPTYPE::default();
     let mut power_data = CM_POWER_DATA::default();
     let mut size = std::mem::size_of::<CM_POWER_DATA>() as u32;
@@ -121,7 +122,9 @@ fn query_devnode_power_state(dev_inst: u32) -> Option<DgpuPowerState> {
             0,
         )
     };
-    if cr != CR_SUCCESS {
+    let min_size = (std::mem::offset_of!(CM_POWER_DATA, PD_MostRecentPowerState)
+        + std::mem::size_of_val(&power_data.PD_MostRecentPowerState)) as u32;
+    if cr != CR_SUCCESS || prop_type.0 != DEVPROP_TYPE_BINARY || size < min_size {
         return None;
     }
 

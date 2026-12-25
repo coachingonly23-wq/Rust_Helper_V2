@@ -44,14 +44,6 @@ pub fn asus_services_running() -> usize {
         .count()
 }
 
-pub fn is_asus_optimization_running() -> bool {
-    let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
-        return false;
-    };
-    let scm = ScHandle(scm);
-    is_service_running(scm.0, "ASUSOptimization")
-}
-
 pub fn set_asus_services_enabled(enable: bool) -> usize {
     let Ok(scm) = (unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }) else {
         log::write_line("SCM connect failed");

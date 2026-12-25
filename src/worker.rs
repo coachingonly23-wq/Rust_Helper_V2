@@ -1,10 +1,13 @@
 #![allow(dead_code)] // Full command set consumed in Phases 5-6
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::acpi::AcpiBackend;
 use crate::config::AppConfig;
@@ -33,17 +36,51 @@ pub enum HwCommand {
     Shutdown,
 }
 
+#[derive(Debug, Clone)]
+pub struct HwNotice {
+    pub message: String,
+    pub accent: u8,
+}
+
 pub struct HardwareWorker {
     tx: Sender<HwCommand>,
     generation: Arc<AtomicU64>,
+    notice_rx: Mutex<Receiver<HwNotice>>,
+    notice_hwnd: Arc<AtomicUsize>,
+    notice_msg: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
+}
+
+fn emit_notice(
+    tx: &Sender<HwNotice>,
+    hwnd_raw: &AtomicUsize,
+    msg_id: &AtomicU32,
+    message: String,
+    accent: u8,
+) {
+    let target = hwnd_raw.load(Ordering::Acquire);
+    let msg = msg_id.load(Ordering::Acquire);
+    if target == 0 || msg == 0 {
+        return;
+    }
+    if tx.send(HwNotice { message, accent }).is_ok() {
+        let hwnd = HWND(target as *mut core::ffi::c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 impl HardwareWorker {
     pub fn spawn(acpi: Arc<dyn AcpiBackend>, nvml: Arc<dyn NvmlBackend>) -> Self {
         let (tx, rx) = mpsc::channel::<HwCommand>();
+        let (notice_tx, notice_rx) = mpsc::channel::<HwNotice>();
         let generation = Arc::new(AtomicU64::new(0));
         let gen_ref = Arc::clone(&generation);
+        let notice_hwnd = Arc::new(AtomicUsize::new(0));
+        let notice_msg = Arc::new(AtomicU32::new(0));
+        let n_hwnd = Arc::clone(&notice_hwnd);
+        let n_msg = Arc::clone(&notice_msg);
 
         let handle = thread::Builder::new()
             .name("hw-worker".to_string())
@@ -106,7 +143,15 @@ impl HardwareWorker {
                             }
                         }
                         HwCommand::SetBatteryLimit { limit } => {
-                            let _ = battery::set_charge_limit(acpi.as_ref(), Some(limit));
+                            if battery::set_charge_limit(acpi.as_ref(), Some(limit)).is_none() {
+                                emit_notice(
+                                    &notice_tx,
+                                    &n_hwnd,
+                                    &n_msg,
+                                    "Charge limit write failed".into(),
+                                    2,
+                                );
+                            }
                         }
                         HwCommand::ToggleChargeFull => {
                             let _ = battery::toggle_charge_full(acpi.as_ref());
@@ -115,12 +160,28 @@ impl HardwareWorker {
                             display::auto_screen();
                         }
                         HwCommand::SetRefreshRate { hz } => {
-                            if let Some(panel) = display::find_laptop_screen() {
-                                let _ = display::set_refresh_rate(&panel, hz);
+                            if let Some(panel) = display::find_laptop_screen()
+                                && !display::set_refresh_rate(&panel, hz)
+                            {
+                                emit_notice(
+                                    &notice_tx,
+                                    &n_hwnd,
+                                    &n_msg,
+                                    format!("Display {hz}Hz failed"),
+                                    2,
+                                );
                             }
                         }
                         HwCommand::SetGpuMode { mode } => {
-                            let _ = gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), mode);
+                            if !gpu::set_gpu_mode(acpi.as_ref(), nvml.as_ref(), mode) {
+                                emit_notice(
+                                    &notice_tx,
+                                    &n_hwnd,
+                                    &n_msg,
+                                    "GPU mode switch failed".into(),
+                                    2,
+                                );
+                            }
                         }
                         HwCommand::AutoGpuMode => {
                             let _ = gpu::auto_gpu_mode(acpi.as_ref(), nvml.as_ref());
@@ -128,6 +189,18 @@ impl HardwareWorker {
                         HwCommand::StopGpuApps => {
                             let count = gpu::stop_gpu_apps(nvml.as_ref());
                             log::write_line(&format!("Stopped {count} GPU process(es)"));
+                            let msg = if count == 0 {
+                                "No GPU apps to stop".into()
+                            } else {
+                                format!("Stopped {count} GPU app(s)")
+                            };
+                            emit_notice(
+                                &notice_tx,
+                                &n_hwnd,
+                                &n_msg,
+                                msg,
+                                if count > 0 { 2 } else { 1 },
+                            );
                         }
                         HwCommand::SetTufBrightness { level } => {
                             let _ = keyboard::set_brightness(acpi.as_ref(), level);
@@ -146,8 +219,27 @@ impl HardwareWorker {
         Self {
             tx,
             generation,
+            notice_rx: Mutex::new(notice_rx),
+            notice_hwnd,
+            notice_msg,
             handle: Some(handle),
         }
+    }
+
+    pub fn set_notice_target(&self, hwnd_raw: usize, msg_id: u32) {
+        self.notice_msg.store(msg_id, Ordering::Release);
+        self.notice_hwnd.store(hwnd_raw, Ordering::Release);
+    }
+
+    pub fn drain_notices(&self) -> Vec<HwNotice> {
+        let Ok(rx) = self.notice_rx.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(notice) = rx.try_recv() {
+            out.push(notice);
+        }
+        out
     }
 
     pub fn generation_handle(&self) -> Arc<AtomicU64> {

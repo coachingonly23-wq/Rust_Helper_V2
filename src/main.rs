@@ -63,6 +63,13 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--battery-report-gen") {
+        if !battery::generate_battery_report() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--battery-report") {
         battery::open_battery_report();
         return;

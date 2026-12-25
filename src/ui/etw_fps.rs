@@ -159,7 +159,7 @@ impl EtwFpsMonitor {
         // Clean up any half-torn-down or exited session/handles before restarting
         // so ProcessTrace early exits never leak context_ptr, TRACEHANDLE, or JoinHandle.
         if self.session_handle != 0
-            || self.trace_handle != 0
+            || self.trace_handle != INVALID_PROCESSTRACE
             || self.thread.is_some()
             || !self.context_ptr.is_null()
         {

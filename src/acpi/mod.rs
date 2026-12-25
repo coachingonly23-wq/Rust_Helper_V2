@@ -19,7 +19,7 @@ use crate::log;
 use crate::platform::win32::{self, OwnedHandle};
 use constants::{
     ATKACPI_PATH, BATTERY_DISCHARGE, CONTROL_CODE, CPU_FAN, DEVS, DSTS, GPU_FAN, INIT, TUF_KB,
-    TUF_KB_BRIGHTNESS, TUF_KB_STATE, TUF_KB2, WDOG,
+    TUF_KB_BRIGHTNESS, TUF_KB_STATE, TUF_KB2,
 };
 
 const ASUS_WMI_KEYBOARD_POWER_BOOT: u32 = 0x03 << 16;
@@ -36,7 +36,6 @@ pub enum FanChannel {
 pub trait AcpiBackend: Send + Sync {
     fn is_connected(&self) -> bool;
     fn device_init(&self) -> [u8; 16];
-    fn device_watchdog(&self) -> [u8; 16];
     fn device_get(&self, device_id: u32) -> i32;
     fn device_get_buf(&self, device_id: u32, status: u32) -> [u8; 16];
     fn device_set(&self, device_id: u32, status: u32, log_name: Option<&str>) -> i32;
@@ -167,10 +166,6 @@ impl AcpiBackend for AtkAcpi {
         self.call_method(INIT, &[0u8; 8])
     }
 
-    fn device_watchdog(&self) -> [u8; 16] {
-        self.call_method(WDOG, &[0u8; 8])
-    }
-
     fn device_get(&self, device_id: u32) -> i32 {
         let out = self.device_get_buf(device_id, 0);
         decode_dsts_i32(&out)
@@ -274,7 +269,7 @@ pub fn decode_dsts_i32(out_buf: &[u8]) -> i32 {
     if (raw & 0xFFFF_0000) == 0x0001_0000 {
         (raw & 0xFFFF) as i32
     } else {
-        (raw as i32).wrapping_sub(65_536)
+        (raw as i32).saturating_sub(65_536)
     }
 }
 
@@ -320,10 +315,6 @@ pub mod mock {
         }
 
         fn device_init(&self) -> [u8; 16] {
-            [0u8; 16]
-        }
-
-        fn device_watchdog(&self) -> [u8; 16] {
             [0u8; 16]
         }
 
@@ -388,6 +379,7 @@ mod tests {
         assert_eq!(decode_dsts_i32(&0u32.to_le_bytes()), -65_536);
         assert!(decode_dsts_i32(&0xFFFF_FFFFu32.to_le_bytes()) < 0);
         assert!(decode_dsts_i32(&0xFFFF_0000u32.to_le_bytes()) < 0);
+        assert!(decode_dsts_i32(&0x8000_0000u32.to_le_bytes()) < 0);
     }
 
     #[test]

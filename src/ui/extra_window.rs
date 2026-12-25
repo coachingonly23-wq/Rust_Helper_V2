@@ -4,9 +4,6 @@ use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
-};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -15,12 +12,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_ARROW, IDC_HAND, IsWindow, KillTimer,
-    LoadCursorW, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOZORDER, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetWindowLongPtrW, GetWindowRect, HTCAPTION, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW,
+    PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOZORDER, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -33,12 +30,12 @@ use crate::ui::d2d::{D2dShared, HwndCanvas, draw_round_rect, draw_text, fill_rou
 use crate::ui::power_window::WM_APP_SYNC_FROM_CHILD;
 use crate::ui::theme::{current_theme, invalidate_theme_cache, with_alpha};
 use crate::ui::widgets::RectF;
+use crate::ui::window_util::apply_dwm_style;
 use crate::worker::{HardwareWorker, HwCommand};
 
 const EXTRA_W: f32 = 512.0;
 const EXTRA_H: f32 = 474.0;
 const DROP_ROW_H: f32 = 22.0;
-const IDT_SVC_REFRESH: usize = 401;
 const WM_APP_SVC_DONE: u32 = WM_APP + 21;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
@@ -758,34 +755,19 @@ impl ExtraState {
                 self.hibernate_mins = modes::get_hibernate_after_mins();
             }
             ExtraAction::ToggleServices => {
-                if self.svc_busy {
+                if self.svc_busy || !win32::is_elevated() {
                     return;
                 }
                 self.svc_busy = true;
                 let enable = self.asus_services == 0;
-                if win32::is_elevated() {
-                    let target = self.hwnd.0 as usize;
-                    std::thread::spawn(move || {
-                        let _ = services::set_asus_services_enabled(enable);
-                        let h = HWND(target as *mut core::ffi::c_void);
-                        unsafe {
-                            let _ = PostMessageW(Some(h), WM_APP_SVC_DONE, WPARAM(0), LPARAM(0));
-                        }
-                    });
-                } else {
-                    let arg = if enable {
-                        "--services-start"
-                    } else {
-                        "--services-stop"
-                    };
-                    if win32::run_elevated_self(arg) {
-                        unsafe {
-                            let _ = SetTimer(Some(self.hwnd), IDT_SVC_REFRESH, 1500, None);
-                        }
-                    } else {
-                        self.svc_busy = false;
+                let target = self.hwnd.0 as usize;
+                std::thread::spawn(move || {
+                    let _ = services::set_asus_services_enabled(enable);
+                    let h = HWND(target as *mut core::ffi::c_void);
+                    unsafe {
+                        let _ = PostMessageW(Some(h), WM_APP_SVC_DONE, WPARAM(0), LPARAM(0));
                     }
-                }
+                });
             }
             ExtraAction::StopGpuAppsNow => {
                 let _ = self.worker_tx.send(HwCommand::StopGpuApps);
@@ -797,17 +779,8 @@ impl ExtraState {
                 log::clear();
             }
             ExtraAction::OpenLog => {
-                let path = log::current_log_path();
-                if let Some(parent) = path.parent()
-                    && !win32::is_reparse_point(parent)
-                    && !win32::is_reparse_point(&path)
-                {
-                    if !path.exists() {
-                        let _ = std::fs::create_dir_all(parent);
-                        let _ = std::fs::write(&path, log::snapshot().join("\n"));
-                    }
-                    win32::shell_open_url(&path.to_string_lossy());
-                }
+                self.open_drop = None;
+                return;
             }
         }
         self.open_drop = None;
@@ -853,25 +826,6 @@ fn format_timeout(prefix: &str, secs: i64) -> String {
         format!("{prefix}: Off")
     } else {
         format!("{prefix}: {secs}s")
-    }
-}
-
-fn apply_dwm_style(hwnd: HWND, dark: bool) {
-    let dark_val: u32 = u32::from(dark);
-    let round_pref: u32 = 2;
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark_val).cast(),
-            4,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&raw const round_pref).cast(),
-            4,
-        );
     }
 }
 
@@ -1203,7 +1157,6 @@ unsafe extern "system" fn extra_wndproc(
                         st.notify_parent();
                     }
                     unsafe {
-                        let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
                         let _ = ShowWindow(hwnd, SW_HIDE);
                     }
                 }
@@ -1212,23 +1165,6 @@ unsafe extern "system" fn extra_wndproc(
         }
         WM_PAINT => {
             paint_extra(hwnd, state);
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            if wparam.0 == IDT_SVC_REFRESH {
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
-                }
-                {
-                    let mut st = state.borrow_mut();
-                    st.svc_busy = false;
-                    st.asus_services = services::asus_services_running();
-                    st.rebuild_layout();
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
             LRESULT(0)
         }
         WM_APP_SVC_DONE => {
@@ -1244,9 +1180,6 @@ unsafe extern "system" fn extra_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
-            }
             if let Ok(mut st) = state.try_borrow_mut() {
                 st.visible = false;
                 st.open_drop = None;
@@ -1415,7 +1348,6 @@ unsafe extern "system" fn extra_wndproc(
 
             match res {
                 ClickResult::CloseWindow => unsafe {
-                    let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 },
                 ClickResult::DragHeader => unsafe {
@@ -1427,14 +1359,14 @@ unsafe extern "system" fn extra_wndproc(
                     );
                 },
                 ClickResult::RunElevatedSvc(arg) => {
-                    if win32::run_elevated_self(arg) {
+                    let target = hwnd.0 as usize;
+                    std::thread::spawn(move || {
+                        let _ = win32::run_elevated_self_wait(arg, 20_000);
+                        let h = HWND(target as *mut core::ffi::c_void);
                         unsafe {
-                            let _ = SetTimer(Some(hwnd), IDT_SVC_REFRESH, 2000, None);
+                            let _ = PostMessageW(Some(h), WM_APP_SVC_DONE, WPARAM(0), LPARAM(0));
                         }
-                    } else if let Ok(mut st) = state.try_borrow_mut() {
-                        st.svc_busy = false;
-                        st.rebuild_layout();
-                    }
+                    });
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -1464,7 +1396,6 @@ unsafe extern "system" fn extra_wndproc(
         }
         WM_DESTROY => {
             unsafe {
-                let _ = KillTimer(Some(hwnd), IDT_SVC_REFRESH);
                 drop(Rc::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }

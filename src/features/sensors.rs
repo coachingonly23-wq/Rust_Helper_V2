@@ -17,7 +17,7 @@ use crate::acpi::constants::{
 use crate::acpi::{AcpiBackend, FanChannel};
 use crate::features::battery::{self, BatteryStatus};
 use crate::features::display;
-use crate::features::gpu::{self, GpuTelemetry};
+use crate::features::gpu::{self, DgpuPowerState, GpuMode, GpuTelemetry};
 use crate::features::nvidia::NvmlBackend;
 
 #[derive(Debug, Clone)]
@@ -37,6 +37,8 @@ struct CpuUtilPdh {
     counter: PDH_HCOUNTER,
     primed: bool,
 }
+
+unsafe impl Send for CpuUtilPdh {}
 
 impl Drop for CpuUtilPdh {
     fn drop(&mut self) {
@@ -249,7 +251,11 @@ pub fn read_sensors(
 
     let mode = gpu::read_gpu_mode(acpi);
     let pstate = gpu::read_dgpu_power_state();
-    let ec_gpu = acpi.device_get(TEMP_GPU);
+    let ec_gpu = if mode != GpuMode::Eco && pstate == DgpuPowerState::ActiveD0 {
+        acpi.device_get(TEMP_GPU)
+    } else {
+        -1
+    };
     let gpu_tele = gpu::read_gpu_telemetry(mode, pstate, nvml, ec_gpu);
 
     let cpu_fan_raw = acpi.get_fan(FanChannel::Cpu);
