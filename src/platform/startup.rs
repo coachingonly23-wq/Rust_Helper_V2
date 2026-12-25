@@ -152,11 +152,37 @@ pub fn is_scheduled() -> bool {
     is_task_scheduled() || is_registry_run_set()
 }
 
+fn is_access_denied(err: &windows::core::Error) -> bool {
+    err.code().0 as u32 == 0x8007_0005
+}
+
 pub fn set_scheduled(enable: bool) -> bool {
+    set_scheduled_inner(enable, true)
+}
+
+pub fn set_scheduled_cli(enable: bool) -> bool {
+    set_scheduled_inner(enable, false)
+}
+
+fn set_scheduled_inner(enable: bool, allow_uac: bool) -> bool {
     if enable {
         let task_ok = match register_logon_task() {
             Ok(()) => true,
             Err(err) => {
+                if allow_uac && !win32::is_elevated() && is_access_denied(&err) {
+                    if win32::run_elevated_self_wait("--startup-enable", 15_000)
+                        && is_task_scheduled()
+                    {
+                        let _ = remove_registry_run();
+                        return true;
+                    }
+                    log::write_line("Elevated startup task update was cancelled or failed");
+                    return false;
+                }
+                if is_task_scheduled() {
+                    log::write_line(&format!("Startup task update failed: {err}"));
+                    return false;
+                }
                 log::write_line(&format!(
                     "Task Scheduler startup failed ({err}); using HKCU Run fallback"
                 ));
@@ -174,8 +200,17 @@ pub fn set_scheduled(enable: bool) -> bool {
         Ok(()) => true,
         Err(err) => {
             if is_task_scheduled() {
-                log::write_line(&format!("Startup task removal failed: {err}"));
-                false
+                if allow_uac && !win32::is_elevated() && is_access_denied(&err) {
+                    let ok = win32::run_elevated_self_wait("--startup-disable", 15_000)
+                        && !is_task_scheduled();
+                    if !ok {
+                        log::write_line("Elevated startup task removal was cancelled or failed");
+                    }
+                    ok
+                } else {
+                    log::write_line(&format!("Startup task removal failed: {err}"));
+                    false
+                }
             } else {
                 true
             }

@@ -35,14 +35,14 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
   - TUF RGB modes, speed, native Direct2D Dark RGB color picker, `0–3` brightness slider, idle timeout, software `FN-Lock`, and `m1`/`fne` keybinds
   - `root\wmi` `AsusAtkWmiEvent` listener thread
 - **UI, Overlay & Worker (`src/ui/`, `src/worker.rs`):**
-  - Direct2D/DirectWrite Dark/Light popup, Power Tuning, Extra Settings, shared `window_util.rs` helpers, and timer-only `ToastWindow` (no detached threads)
+  - Direct2D/DirectWrite Dark/Light popup, Power Tuning, Extra Settings, shared `window_util.rs` helpers, and reusable `ToastHideWorker` `ToastWindow` (joined cleanly on drop; auto-hides even if Windows starves `WM_TIMER`)
   - Background `SensorTicker` thread with shared `SensorSnapshot` (non-blocking UI, zero double polling, 0 wakeups/sec when hidden/paused)
   - Click-through floating HUD (`Ctrl+Shift+O` toggle, `Ctrl+Shift+Drag` move, `Ctrl+Shift+Click` mode, `Ctrl+Shift+Wheel` resize, `Ctrl+Shift+Middle-click` reset) with on-demand `DXGKRNL` ETW FPS counter
   - `HardwareWorker` with generation cancellation and real `HwNotice` error/result toasts
 - **Platform & Security (`src/platform/`, `src/config.rs`, `src/log.rs`):**
   - `asInvoker` manifest with `LOAD_LIBRARY_SEARCH_SYSTEM32` DLL hardening
   - Atomic `AppConfig` with symlink/reparse-point checks (reused from `win32::is_reparse_point`) and lenient JSON recovery
-  - Startup task (`TASK_RUNLEVEL_HIGHEST`) only enabled when the canonicalized EXE lives inside a protected admin folder (`C:\Program Files\`, `Program Files (x86)`, or `SystemRoot`)
+  - Startup task (`TASK_RUNLEVEL_HIGHEST`) only enabled when the canonicalized EXE lives inside a protected admin folder (`C:\Program Files\`, `Program Files (x86)`, or `SystemRoot`), with automatic UAC fallback (`--startup-enable` / `--startup-disable`) if an existing Admin task returns `Access is denied`
   - Accurate background `run_elevated_self_wait` + `WM_APP_SVC_DONE` refresh for ASUS service start/stop
 
 ---
@@ -52,7 +52,7 @@ A lightweight, pure-Rust, zero-runtime-dependency control tool for **ASUS TUF Ga
 Run **`RustHelper-Setup.exe`** from GitHub Releases to install cleanly to **`C:\Program Files\RustHelper\RustHelper.exe`** with:
 - Start Menu shortcut & optional Desktop shortcut
 - Proper Windows **Settings → Installed apps** Uninstall support (removes startup task on uninstall)
-- Non-elevated post-install launch (`runasoriginaluser`)
+- Elevated post-install launch so ETW FPS counter and Startup toggle work immediately (matches reboot task)
 
 ---
 
@@ -64,6 +64,7 @@ Run **`RustHelper-Setup.exe`** from GitHub Releases to install cleanly to **`C:\
 - `RustHelper.exe --battery-report` — Generate battery report (without launching browser elevated)
 - `RustHelper.exe --battery-report-gen` — Internal elevated HTML report generator
 - `RustHelper.exe --services-stop` / `--services-start` — Stop/start ASUS services
+- `RustHelper.exe --startup-enable` / `--startup-disable` — Internal elevated startup task updater
 - `RustHelper.exe charge` — Apply configured charge limit and exit
 
 ---

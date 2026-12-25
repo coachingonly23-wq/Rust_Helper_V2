@@ -63,6 +63,20 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--startup-enable") {
+        if !platform::startup::set_scheduled_cli(true) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if args.iter().any(|a| a == "--startup-disable") {
+        if !platform::startup::set_scheduled_cli(false) {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--battery-report-gen") {
         if !battery::generate_battery_report() {
             std::process::exit(1);

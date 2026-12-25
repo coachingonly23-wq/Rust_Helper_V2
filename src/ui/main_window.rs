@@ -2428,6 +2428,7 @@ unsafe extern "system" fn main_wndproc(
                         if let Some(o) = ov {
                             o.set_display_paused(true);
                         }
+                        state.borrow().sync_sensor_ticker();
                     }
                     PostPower::ResumeOverlay(ov, main_hwnd, vis) => {
                         if let Some(o) = ov {

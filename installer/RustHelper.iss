@@ -6,6 +6,7 @@
 AppId={{7E8E6A4B-5C31-4B2A-9D1C-9B2F4D0F506A}
 AppName=Rust Helper
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
 AppPublisher=Rust Helper
 DefaultDirName={autopf}\RustHelper
 DefaultGroupName=Rust Helper
@@ -37,7 +38,7 @@ Name: "{autoprograms}\Rust Helper"; Filename: "{app}\RustHelper.exe"
 Name: "{autodesktop}\Rust Helper"; Filename: "{app}\RustHelper.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\RustHelper.exe"; Description: "{cm:LaunchProgram,Rust Helper}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\RustHelper.exe"; Description: "{cm:LaunchProgram,Rust Helper}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""RustHelper"" /F"; Flags: runhidden; RunOnceId: "RemoveStartupTask"
